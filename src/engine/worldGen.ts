@@ -112,27 +112,56 @@ function pickRegionFaction(sx: number, sy: number, hasWorldPort: boolean, rng: (
 }
 
 function pickRegionBiome(centerX: number, centerY: number): IslandBiome {
-  const worldBiome = worldMapProvider.getBiomeAt(centerX, centerY);
-  const latNorm = Math.abs(centerY / WORLD_CONFIG.WORLD_HEIGHT_METERS - 0.5) * 2; // 0 equator .. 1 poles
-  if (worldBiome === 'HIGHLAND' || worldBiome === 'MOUNTAIN_PEAK') return 'VOLCANIC';
-  if (worldBiome === 'PLATEAU') return latNorm < 0.45 ? 'OASIS' : 'RUINS';
-  if (worldBiome === 'BEACH') return latNorm < 0.42 ? 'CORAL_REEF' : 'TROPICAL';
-  if (worldBiome === 'INLAND_WATER') return 'DARK_LAGOON';
-  return latNorm < 0.38 ? 'JUNGLE' : 'TROPICAL';
+  const climate = worldMapProvider.getClimateAndBiomeAt(centerX, centerY);
+  if (climate.isInlandWater) return 'DARK_LAGOON';
+  if (climate.zone === 'ALPINE') return 'VOLCANIC';
+  if (climate.zone === 'ARID') return 'OASIS';
+  if (climate.zone === 'TROPICAL') return 'JUNGLE';
+  if (climate.zone === 'COASTAL') return Math.abs(climate.lat) < 34 ? 'CORAL_REEF' : 'TROPICAL';
+  if (climate.zone === 'BOREAL') return 'RUINS';
+  return climate.elevationMeters > 340 ? 'RUINS' : 'TROPICAL';
 }
 
 function coherentClusterSignal(x: number, y: number): number {
-  const a = Math.sin(x * 0.017 + y * 0.011) * Math.cos(x * 0.009 - y * 0.015);
-  const b = Math.sin(x * 0.043 - y * 0.037) * 0.5;
-  return (a + b + 1.5) / 3; // ~0..1
+  const grove = Math.sin(x * 0.013 + y * 0.009) * Math.cos(x * 0.008 - y * 0.014);
+  const sub = Math.sin(x * 0.037 - y * 0.031) * 0.45;
+  const clearing = Math.cos(x * 0.0055 + y * 0.0062) * 0.35;
+  return clamp((grove + sub + clearing + 1.8) / 3.6, 0, 1);
 }
 
-function pickTreeKind(x: number, y: number, elevation: number): WorldTreeKind {
-  const latNorm = Math.abs(y / WORLD_CONFIG.WORLD_HEIGHT_METERS - 0.5) * 2;
-  if (elevation < 45 && latNorm < 0.55) return 'PALM';
-  if (elevation > 620 || latNorm > 0.64) return 'PINE';
-  if (elevation < 22 && latNorm < 0.72) return 'PALM';
-  return 'BROADLEAF';
+function pickTreeKind(
+  x: number,
+  y: number,
+  elevation: number,
+  rng: () => number
+): WorldTreeKind {
+  const climate = worldMapProvider.getClimateAndBiomeAt(x, y);
+  const absLat = Math.abs(climate.lat);
+
+  switch (climate.zone) {
+    case 'ALPINE':
+      return 'PINE';
+    case 'BOREAL':
+      return rng() < 0.86 ? 'PINE' : 'BROADLEAF';
+    case 'TROPICAL':
+      return rng() < 0.68 ? 'TROPICAL' : 'BROADLEAF';
+    case 'ARID':
+      if (climate.moisture > 0.44) {
+        return rng() < 0.48 ? 'TROPICAL' : 'ARID';
+      }
+      return rng() < 0.88 ? 'ARID' : 'BROADLEAF';
+    case 'COASTAL':
+      if (absLat < 40) {
+        return rng() < 0.8 ? 'TROPICAL' : 'BROADLEAF';
+      }
+      return rng() < 0.65 ? 'PINE' : 'BROADLEAF';
+    case 'TEMPERATE':
+    default:
+      if (elevation > 580) {
+        return rng() < 0.62 ? 'PINE' : 'BROADLEAF';
+      }
+      return rng() < 0.82 ? 'BROADLEAF' : 'PINE';
+  }
 }
 
 export function getIslandRadiusAtAngle(island: Island, angle: number): number {
@@ -316,15 +345,16 @@ export function generateSectorIsland(
       y: worldPortInSector.y,
       angle: worldPortInSector.dockAngle,
     };
-  } else if (hasCoast && (rng() < 0.55 || walkableSamples >= 4)) {
-    const spot = worldMapProvider.findNearestCoastalSpot(centerX, centerY, 18);
+  } else if (hasCoast && (rng() < 0.85 || walkableSamples >= 2)) {
+    const anchorPt = walkablePoints[0] ?? { x: centerX, y: centerY };
+    const spot = worldMapProvider.findNearestCoastalSpot(anchorPt.x, anchorPt.y, 24);
     if (
-      Math.abs(shortestWorldDeltaX(centerX, spot.playerX)) <= SECTOR_SIZE * 0.48 &&
-      Math.abs(spot.playerY - centerY) <= SECTOR_SIZE * 0.48
+      Math.abs(shortestWorldDeltaX(centerX, spot.shoreX)) <= SECTOR_SIZE * 0.49 &&
+      Math.abs(spot.shoreY - centerY) <= SECTOR_SIZE * 0.49
     ) {
       traderDock = {
-        x: spot.playerX + Math.cos(spot.coastAngle) * 14,
-        y: spot.playerY + Math.sin(spot.coastAngle) * 14,
+        x: spot.shoreX,
+        y: spot.shoreY,
         angle: spot.coastAngle,
       };
     }
@@ -397,61 +427,95 @@ export function generateSectorIsland(
     }
   }
 
-  // Elevation & slope-driven clustered tree placement (with SpatialGrid minimum spacing + isCuttable: false)
+  // Climate-, elevation-, and slope-driven clustered groves & open meadows (SpatialGrid spacing + isCuttable: false)
   const palms: PalmTree[] = [];
   const treeGrid = new SpatialGrid<PalmTree>(8);
-  const treeMinDist = WORLD_CONFIG.TREE_MIN_SPACING_METERS;
-  const maxTrees = Math.min(130, Math.round(walkableSamples * 4.5 * WORLD_CONFIG.TREE_CLUSTER_DENSITY));
-  const candidateAttempts = maxTrees * 7;
+  const sectorClimate = worldMapProvider.getClimateAndBiomeAt(centerX, centerY);
+  const zoneDensityMult =
+    sectorClimate.zone === 'TROPICAL'
+      ? 1.25
+      : sectorClimate.zone === 'TEMPERATE'
+      ? 1.05
+      : sectorClimate.zone === 'BOREAL'
+      ? 0.95
+      : sectorClimate.zone === 'COASTAL'
+      ? 0.48
+      : sectorClimate.zone === 'ARID'
+      ? 0.28
+      : 0.14;
+  const baseMinSpacing = WORLD_CONFIG.TREE_MIN_SPACING_METERS;
+  const treeMinDist =
+    sectorClimate.zone === 'ARID' || sectorClimate.zone === 'COASTAL'
+      ? baseMinSpacing * 1.6
+      : baseMinSpacing;
+  const maxTrees = Math.min(
+    170,
+    Math.round(walkableSamples * 5.2 * WORLD_CONFIG.TREE_CLUSTER_DENSITY * zoneDensityMult)
+  );
+  const candidateAttempts = maxTrees * 9;
 
   for (let i = 0; i < candidateAttempts && palms.length < maxTrees; i++) {
     const tx = baseX + 8 + rng() * (SECTOR_SIZE - 16);
     const ty = baseY + 8 + rng() * (SECTOR_SIZE - 16);
 
-    if (worldMapProvider.isInlandWaterAt(tx, ty)) continue;
-    const elev = worldMapProvider.getElevationAt(tx, ty);
+    if (worldMapProvider.isWaterAt(tx, ty) || worldMapProvider.isInlandWaterAt(tx, ty)) continue;
+    const elev = worldMapProvider.getElevationMeters(tx, ty);
     if (elev < WORLD_CONFIG.TREE_MIN_ELEVATION || elev > WORLD_CONFIG.TREE_MAX_ELEVATION) {
       continue;
     }
 
-    const slope = worldMapProvider.getTerrainSlopeAt(tx, ty, 4);
-    if (slope.magnitude > WORLD_CONFIG.TREE_MAX_SLOPE) continue;
-    if (slope.magnitude > 0.2) {
-      const keepRatio = clamp(1 - (slope.magnitude - 0.2) / (WORLD_CONFIG.TREE_MAX_SLOPE - 0.2), 0.15, 1);
+    const slope = worldMapProvider.getSlopeAt(tx, ty, 4);
+    if (slope > WORLD_CONFIG.TREE_MAX_SLOPE) continue;
+    if (slope > 0.2) {
+      const keepRatio = clamp(1 - (slope - 0.2) / (WORLD_CONFIG.TREE_MAX_SLOPE - 0.2), 0.12, 1);
       if (rng() > keepRatio) continue;
     }
-    if (elev > 750) {
-      const altRatio = clamp(1 - (elev - 750) / (WORLD_CONFIG.TREE_MAX_ELEVATION - 750), 0.12, 1);
+
+    const localClimate = worldMapProvider.getClimateAndBiomeAt(tx, ty);
+    if (localClimate.zone === 'ALPINE' && elev > 1750) continue;
+    if (localClimate.zone === 'ARID' && localClimate.moisture < 0.36 && rng() > 0.35) continue;
+    if (localClimate.zone === 'COASTAL' && elev < 6 && rng() > 0.42) continue;
+
+    if (elev > 880) {
+      const altRatio = clamp(1 - (elev - 880) / (WORLD_CONFIG.TREE_MAX_ELEVATION - 880), 0.08, 1);
       if (rng() > altRatio) continue;
     }
 
-    // Coherent grove clustering
+    // Balanced coherent groves separated by open grassy meadows
     const cluster = coherentClusterSignal(tx, ty);
-    if (rng() > clamp(cluster * 1.15 * WORLD_CONFIG.TREE_CLUSTER_DENSITY + 0.12, 0.08, 0.96)) {
-      continue;
-    }
+    if (cluster < 0.26 && rng() > 0.08) continue;
+    const groveProb = clamp(
+      Math.pow(cluster, 1.35) * 1.25 * WORLD_CONFIG.TREE_CLUSTER_DENSITY + 0.06,
+      0.04,
+      0.95
+    );
+    if (rng() > groveProb) continue;
 
-    if (traderDock && dist(tx, ty, traderDock.x, traderDock.y) < 16) continue;
-    if (fortPos && dist(tx, ty, fortPos.x, fortPos.y) < 14) continue;
-    if (caves.some((c) => dist(tx, ty, c.x, c.y) < 10)) continue;
-    if (landmarks.some((lm) => dist(tx, ty, lm.x, lm.y) < lm.radius + 5)) continue;
+    if (traderDock && dist(tx, ty, traderDock.x, traderDock.y) < 18) continue;
+    if (fortPos && dist(tx, ty, fortPos.x, fortPos.y) < 16) continue;
+    if (caves.some((c) => dist(tx, ty, c.x, c.y) < 11)) continue;
+    if (landmarks.some((lm) => dist(tx, ty, lm.x, lm.y) < lm.radius + 6)) continue;
 
     const nearestTree = treeGrid.queryNearest(tx, ty, treeMinDist);
     if (nearestTree.item) continue;
 
-    const kind = pickTreeKind(tx, ty, elev);
+    const kind = pickTreeKind(tx, ty, elev, rng);
+    const speciesVariant = Math.floor(rng() * 3);
     const tree: PalmTree = {
       id: `tree_${sx}_${sy}_${palms.length}`,
       x: tx,
       y: ty,
-      scale: 0.8 + rng() * 0.55,
+      scale: kind === 'ARID' ? 0.78 + rng() * 0.46 : 0.82 + rng() * 0.56,
       rotation: rng() * Math.PI * 2,
-      frondCount: kind === 'PALM' ? 6 + Math.floor(rng() * 3) : 8,
+      frondCount: kind === 'TROPICAL' || kind === 'PALM' ? 6 + Math.floor(rng() * 3) : 8,
       swayOffset: rng() * Math.PI * 2,
-      hasCoconuts: kind === 'PALM' && rng() > 0.35,
+      hasCoconuts: (kind === 'TROPICAL' || kind === 'PALM') && elev < 45 && rng() > 0.35,
       kind,
       elevation: elev,
       isCuttable: false,
+      health: kind === 'PINE' ? 120 : kind === 'BROADLEAF' ? 110 : kind === 'ARID' ? 85 : 95,
+      woodYield: kind === 'ARID' ? 2 : 4,
+      speciesVariant,
     };
     palms.push(tree);
     treeGrid.insert(tree);

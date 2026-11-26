@@ -27,31 +27,43 @@ export const WORLD_CONFIG = {
   // Elevation & Sea Level (meters)
   SEA_LEVEL: 0,
   SHORE_BAND_METERS: 18,
-  BEACH_MAX_ELEVATION: 24,
-  LOWLAND_MAX_ELEVATION: 280,
+  BEACH_MAX_ELEVATION: 20,
+  LOWLAND_MAX_ELEVATION: 290,
   PLATEAU_MAX_ELEVATION: 1100,
-  HIGHLAND_MAX_ELEVATION: 2200,
+  HIGHLAND_MAX_ELEVATION: 2250,
   MAX_ELEVATION_METERS: 4200,
   INLAND_WATER_ELEVATION: -1.4,
 
   // Walkability & Mountain slope thresholds
   MAX_WALKABLE_SLOPE: 0.62,
-  MOUNTAIN_IMPASSABLE_ELEVATION: 1650,
+  MOUNTAIN_IMPASSABLE_ELEVATION: 1750,
 
-  // Tree placement parameters (elevation, slope, spacing, density)
-  TREE_MIN_ELEVATION: 4.5,
-  TREE_MAX_ELEVATION: 1350,
-  TREE_MAX_SLOPE: 0.38,
-  TREE_MIN_SPACING_METERS: 6.8,
-  TREE_CLUSTER_DENSITY: 0.68,
+  // 3D Hillshading & Relief parameters (pronounced top-left warm sunlight)
+  HILLSHADE_RELIEF_SCALE: 2.85,
+  HILLSHADE_LIGHT_X: -0.64,
+  HILLSHADE_LIGHT_Y: -0.64,
+  HILLSHADE_LIGHT_Z: 0.42,
+
+  // Tree placement & climate-belt parameters
+  TREE_MIN_ELEVATION: 3.0,
+  TREE_MAX_ELEVATION: 1850,
+  TREE_MAX_SLOPE: 0.36,
+  TREE_MIN_SPACING_METERS: 5.4,
+  TREE_CLUSTER_DENSITY: 0.72,
   TREE_CHUNK_SIZE_METERS: 128,
 
   // Terrain & gameplay chunking
   TERRAIN_TILE_SIZE_METERS: 128,
   TERRAIN_TILE_PX: 128, // 1 px/m baked relief tile texture
+  TERRAIN_MAX_CACHED_TILES: 160,
   REGION_SIZE_METERS: 1000, // 1 km x 1 km gameplay regions (exact divisor of 40,000 km)
   WORLD_MAP_ASSET_PATH: './assets/aistudio/hazine_av__a0890c82.png',
 } as const;
+
+export interface LatLon {
+  lat: number; // +90 (North) .. -90 (South), 0 = Equator
+  lon: number; // -180 (West) .. +180 (East)
+}
 
 export function wrapWorldX(x: number): number {
   const w = WORLD_CONFIG.WORLD_WIDTH_METERS;
@@ -61,6 +73,21 @@ export function wrapWorldX(x: number): number {
 
 export function clampWorldY(y: number): number {
   return Math.max(1200, Math.min(WORLD_CONFIG.WORLD_HEIGHT_METERS - 1200, y));
+}
+
+export function worldToLatLon(wx: number, wy: number): LatLon {
+  const x = wrapWorldX(wx);
+  const y = Math.max(0, Math.min(WORLD_CONFIG.WORLD_HEIGHT_METERS, wy));
+  const lon = (x / WORLD_CONFIG.WORLD_WIDTH_METERS) * 360 - 180;
+  const lat = 90 - (y / WORLD_CONFIG.WORLD_HEIGHT_METERS) * 180;
+  return { lat, lon };
+}
+
+export function latLonToWorld(lat: number, lon: number): { wx: number; wy: number } {
+  const clampedLat = Math.max(-90, Math.min(90, lat));
+  const wx = wrapWorldX(((lon + 180) / 360) * WORLD_CONFIG.WORLD_WIDTH_METERS);
+  const wy = ((90 - clampedLat) / 180) * WORLD_CONFIG.WORLD_HEIGHT_METERS;
+  return { wx, wy };
 }
 
 export function shortestWorldDeltaX(fromX: number, toX: number): number {

@@ -68,7 +68,29 @@ export type WorldBiome =
   | 'HIGHLAND'
   | 'MOUNTAIN_PEAK';
 
-export type WorldTreeKind = 'PALM' | 'BROADLEAF' | 'PINE';
+export type ClimateZone =
+  | 'COASTAL'
+  | 'TROPICAL'
+  | 'ARID'
+  | 'TEMPERATE'
+  | 'BOREAL'
+  | 'ALPINE';
+
+export interface ClimateBiomeSample {
+  zone: ClimateZone;
+  worldBiome: WorldBiome;
+  lat: number;
+  lon: number;
+  elevationMeters: number;
+  moisture: number;
+  temperature: number;
+  coastFactor: number;
+  slope: number;
+  isWater: boolean;
+  isInlandWater: boolean;
+}
+
+export type WorldTreeKind = 'PALM' | 'TROPICAL' | 'BROADLEAF' | 'PINE' | 'ARID';
 
 export interface TerrainSlope {
   dx: number;
@@ -98,7 +120,10 @@ export interface PalmTree {
   hasCoconuts: boolean;
   kind?: WorldTreeKind;
   elevation?: number;
-  isCuttable?: boolean;
+  isCuttable: boolean;
+  health?: number;
+  woodYield?: number;
+  speciesVariant?: number;
 }
 
 export interface RockProp {

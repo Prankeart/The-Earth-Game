@@ -316,47 +316,78 @@ export const MiniMap: React.FC<MiniMapProps> = ({
             const wy = clampWorldY(cy - sampleRadius + (py + 0.5) * stepM);
             for (let px = 0; px < gridN; px++) {
               const wx = wrapWorldX(cx - sampleRadius + (px + 0.5) * stepM);
-              const biome = worldMapProvider.getBiomeAt(wx, wy);
+              const sample = worldMapProvider.getClimateAndBiomeAt(wx, wy);
+              const elev = sample.elevationMeters;
               let r = 8;
               let g = 46;
               let b = 68;
-              if (biome === 'DEEP_SEA') {
-                r = 6;
-                g = 38;
-                b = 60;
-              } else if (biome === 'SHALLOW_SEA') {
-                r = 16;
-                g = 114;
-                b = 144;
-              } else if (biome === 'INLAND_WATER') {
-                r = 16;
-                g = 148;
-                b = 112;
-              } else if (biome === 'BEACH') {
-                r = 226;
-                g = 194;
-                b = 132;
-              } else if (biome === 'LOWLAND') {
-                r = 104;
-                g = 166;
-                b = 82;
-              } else if (biome === 'PLATEAU') {
-                r = 176;
-                g = 148;
-                b = 76;
-              } else if (biome === 'HIGHLAND') {
-                r = 184;
-                g = 112;
-                b = 50;
-              } else {
-                r = 132;
-                g = 72;
-                b = 34;
-              }
 
-              if (biome !== 'DEEP_SEA' && biome !== 'SHALLOW_SEA' && biome !== 'INLAND_WATER') {
-                const slope = worldMapProvider.getTerrainSlopeAt(wx, wy, 10);
-                const shade = Math.max(-28, Math.min(28, Math.round((-slope.dx * 0.7 - slope.dy * 0.7) * 42)));
+              if (sample.isInlandWater) {
+                r = 18;
+                g = 154;
+                b = 122;
+              } else if (sample.isWater) {
+                if (elev > -18) {
+                  r = 22;
+                  g = 126;
+                  b = 156;
+                } else {
+                  r = 8;
+                  g = 52;
+                  b = 80;
+                }
+              } else {
+                switch (sample.zone) {
+                  case 'COASTAL':
+                    r = 236;
+                    g = 212;
+                    b = 148;
+                    break;
+                  case 'TROPICAL':
+                    r = 76;
+                    g = 172;
+                    b = 76;
+                    break;
+                  case 'ARID':
+                    r = 216;
+                    g = 178;
+                    b = 112;
+                    break;
+                  case 'TEMPERATE':
+                    r = 122;
+                    g = 192;
+                    b = 92;
+                    break;
+                  case 'BOREAL':
+                    r = 76;
+                    g = 130;
+                    b = 88;
+                    break;
+                  case 'ALPINE':
+                    if (elev >= 2450 || Math.abs(sample.lat) >= 71) {
+                      r = 220;
+                      g = 228;
+                      b = 236;
+                    } else {
+                      r = 136;
+                      g = 114;
+                      b = 102;
+                    }
+                    break;
+                }
+
+                if (sample.zone !== 'ALPINE' && elev > 550) {
+                  const rockT = Math.min(0.68, (elev - 550) / 1300);
+                  r = Math.round(r * (1 - rockT) + 162 * rockT);
+                  g = Math.round(g * (1 - rockT) + 122 * rockT);
+                  b = Math.round(b * (1 - rockT) + 84 * rockT);
+                }
+
+                const grad = worldMapProvider.getTerrainGradientAt(wx, wy, 10);
+                const shade = Math.max(
+                  -34,
+                  Math.min(34, Math.round((-grad.gx * 0.72 - grad.gy * 0.72) * 52))
+                );
                 r = Math.max(0, Math.min(255, r + shade));
                 g = Math.max(0, Math.min(255, g + shade));
                 b = Math.max(0, Math.min(255, b + shade));

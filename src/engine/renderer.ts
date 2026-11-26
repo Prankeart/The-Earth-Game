@@ -40,8 +40,8 @@ import { clearTerrainCache, renderTerrainLayer } from './terrainRenderer';
 const U2M = WORLD_CONFIG.UNIT_TO_METER;
 
 function elevLift(wx: number, wy: number): number {
-  const elev = worldMapProvider.getElevationAt(wx, wy);
-  return elev > 0 ? -clamp(elev / 900, 0, 1.35) : 0;
+  const elev = worldMapProvider.getElevationMeters(wx, wy);
+  return elev > 0 ? -clamp(elev / 780, 0, 1.65) : 0;
 }
 
 export interface RenderState {
@@ -1813,10 +1813,11 @@ function drawWorldTree(
   timeSec: number
 ) {
   const kind = tree.kind ?? 'PALM';
+  const variant = tree.speciesVariant ?? 0;
   const scale = tree.scale;
   const sway = Math.sin(timeSec * 1.35 + tree.swayOffset) * 0.055;
 
-  if (kind === 'PALM') {
+  if (kind === 'PALM' || (kind === 'TROPICAL' && variant !== 2)) {
     drawPalmTree(
       ctx,
       drawX,
@@ -1831,8 +1832,55 @@ function drawWorldTree(
     return;
   }
 
+  // Lush equatorial broad-canopy tropical jungle tree (when TROPICAL variant === 2)
+  if (kind === 'TROPICAL') {
+    ctx.save();
+    ctx.translate(drawX + 12 * scale, drawY + 14 * scale);
+    ctx.fillStyle = 'rgba(6, 26, 32, 0.27)';
+    ctx.beginPath();
+    ctx.arc(0, 0, 32 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(drawX, drawY);
+    ctx.fillStyle = '#58371E';
+    ctx.beginPath();
+    ctx.arc(0, 0, 6.5 * scale, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.rotate(sway * 0.7);
+    ctx.fillStyle = '#1D6E3D';
+    ctx.strokeStyle = '#114726';
+    ctx.lineWidth = 1.8;
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2 + tree.rotation;
+      ctx.beginPath();
+      ctx.arc(Math.cos(a) * 16 * scale, Math.sin(a) * 16 * scale, 15 * scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+    ctx.fillStyle = '#2EA04E';
+    ctx.beginPath();
+    ctx.arc(-2 * scale, -2 * scale, 19 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#5AD264';
+    ctx.beginPath();
+    ctx.arc(-5 * scale, -5 * scale, 11 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    // Tropical blossom accents
+    ctx.fillStyle = '#FB7185';
+    for (let b = 0; b < 3; b++) {
+      const ba = tree.rotation + b * 2.1;
+      ctx.beginPath();
+      ctx.arc(Math.cos(ba) * 11 * scale, Math.sin(ba) * 11 * scale, 2.3 * scale, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    return;
+  }
+
   if (kind === 'PINE') {
-    // Ground shadow
     ctx.save();
     ctx.translate(drawX + 10 * scale, drawY + 12 * scale);
     ctx.fillStyle = 'rgba(7, 28, 36, 0.25)';
@@ -1841,7 +1889,6 @@ function drawWorldTree(
     ctx.fill();
     ctx.restore();
 
-    // Trunk
     ctx.save();
     ctx.translate(drawX, drawY);
     ctx.rotate(tree.rotation + sway * 0.4);
@@ -1850,11 +1897,10 @@ function drawWorldTree(
     ctx.arc(0, 0, 5.5 * scale, 0, Math.PI * 2);
     ctx.fill();
 
-    // Layered evergreen conifer tiers
     const tiers = [
-      { r: 28 * scale, fill: '#1F5E3B', stroke: '#133E26' },
-      { r: 20 * scale, fill: '#2B7A4B', stroke: '#1A5231' },
-      { r: 12 * scale, fill: '#3C9B5F', stroke: '#256B3F' },
+      { r: 28 * scale, fill: '#1B5939', stroke: '#113A24' },
+      { r: 20 * scale, fill: '#28774A', stroke: '#184E2F' },
+      { r: 12 * scale, fill: '#3B9A5E', stroke: '#23683D' },
     ];
     for (let t = 0; t < tiers.length; t++) {
       const tier = tiers[t];
@@ -1867,7 +1913,7 @@ function drawWorldTree(
         const a = (i / (spikes * 2)) * Math.PI * 2 + t * 0.35;
         const rad = i % 2 === 0 ? tier.r : tier.r * 0.62;
         const px = Math.cos(a) * rad;
-        const py = Math.sin(a) * rad - t * 2.5 * scale;
+        const py = Math.sin(a) * rad - t * 2.6 * scale;
         if (i === 0) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
@@ -1879,7 +1925,56 @@ function drawWorldTree(
     return;
   }
 
-  // BROADLEAF canopy tree
+  // ARID / Desert Acacia & Hardy Scrub Tree
+  if (kind === 'ARID') {
+    ctx.save();
+    ctx.translate(drawX + 11 * scale, drawY + 12 * scale);
+    ctx.fillStyle = 'rgba(38, 28, 14, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 27 * scale, 20 * scale, tree.rotation * 0.3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(drawX, drawY);
+    ctx.rotate(sway * 0.5);
+
+    // Gnarled sun-bleached trunk & spreading branches
+    ctx.strokeStyle = '#7C5A38';
+    ctx.lineWidth = 4.8 * scale;
+    ctx.lineCap = 'round';
+    for (let b = 0; b < 3; b++) {
+      const ba = tree.rotation + (b / 3) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(Math.cos(ba) * 14 * scale, Math.sin(ba) * 14 * scale);
+      ctx.stroke();
+    }
+
+    // Flat umbrella olive-sage foliage pads
+    const padCount = variant === 0 ? 3 : 4;
+    for (let p = 0; p < padCount; p++) {
+      const pa = tree.rotation + (p / padCount) * Math.PI * 2;
+      const px = Math.cos(pa) * 12 * scale;
+      const py = Math.sin(pa) * 11 * scale - 1.5 * scale;
+      ctx.fillStyle = '#6E8242';
+      ctx.strokeStyle = '#4B5B2A';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(px, py, 14 * scale, 10 * scale, pa, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#97AD5B';
+      ctx.beginPath();
+      ctx.ellipse(px - 2 * scale, py - 2 * scale, 8 * scale, 5.5 * scale, pa, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+    return;
+  }
+
+  // BROADLEAF temperate canopy tree (warm layered oak/maple crown)
   ctx.save();
   ctx.translate(drawX + 11 * scale, drawY + 13 * scale);
   ctx.fillStyle = 'rgba(7, 32, 42, 0.24)';
@@ -1901,8 +1996,11 @@ function drawWorldTree(
   ctx.translate(Math.cos(tree.rotation) * 4 * scale, Math.sin(tree.rotation) * 4 * scale);
   ctx.rotate(sway);
 
-  // Outer lush foliage crown
-  ctx.fillStyle = '#3C873A';
+  const outerFill = variant === 1 ? '#45943E' : variant === 2 ? '#599E3A' : '#3C873A';
+  const midFill = variant === 1 ? '#64B852' : variant === 2 ? '#7DC14E' : '#58AD4D';
+  const topFill = variant === 1 ? '#87D66C' : variant === 2 ? '#A3DE68' : '#78C864';
+
+  ctx.fillStyle = outerFill;
   ctx.strokeStyle = '#255D26';
   ctx.lineWidth = 1.8;
   for (let i = 0; i < 5; i++) {
@@ -1912,11 +2010,11 @@ function drawWorldTree(
     ctx.fill();
     ctx.stroke();
   }
-  ctx.fillStyle = '#58AD4D';
+  ctx.fillStyle = midFill;
   ctx.beginPath();
   ctx.arc(-2 * scale, -3 * scale, 17 * scale, 0, Math.PI * 2);
   ctx.fill();
-  ctx.fillStyle = '#78C864';
+  ctx.fillStyle = topFill;
   ctx.beginPath();
   ctx.arc(-5 * scale, -6 * scale, 10 * scale, 0, Math.PI * 2);
   ctx.fill();

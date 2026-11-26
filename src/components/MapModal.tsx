@@ -56,7 +56,7 @@ interface MapModalProps {
 
 const MIN_MAP_ZOOM = 0.000018;
 const MAX_MAP_ZOOM = 8.0;
-const INITIAL_MAP_ZOOM = 0.0018;
+const INITIAL_MAP_ZOOM = 0.008;
 
 function formatWorldDist(meters: number): string {
   const m = Math.round(meters);
@@ -102,6 +102,16 @@ export const MapModal: React.FC<MapModalProps> = ({
     y: clampWorldY(isSailing ? boatPos.y : playerPos.y),
   });
   const [canvasTick, setCanvasTick] = useState(0);
+  const localTerrainPatchRef = useRef<{
+    canvas: HTMLCanvasElement;
+    centerX: number;
+    centerY: number;
+    minY: number;
+    maxY: number;
+    halfW: number;
+    zoom: number;
+    imageReady: boolean;
+  } | null>(null);
   const filterMenuRef = useRef<HTMLDivElement | null>(null);
   const legendMenuRef = useRef<HTMLDivElement | null>(null);
   const harborsMenuRef = useRef<HTMLDivElement | null>(null);
@@ -235,6 +245,7 @@ export const MapModal: React.FC<MapModalProps> = ({
       window.removeEventListener('blur', clearPointers);
       canvas.width = 0;
       canvas.height = 0;
+      localTerrainPatchRef.current = null;
     };
   }, []);
 
@@ -311,14 +322,171 @@ export const MapModal: React.FC<MapModalProps> = ({
     const originRelX = shortestWorldDeltaX(offset.x, 0);
 
     if (preview) {
-      ctx.imageSmoothingEnabled = zoom < 0.02;
+      ctx.imageSmoothingEnabled = true;
       for (const tileShift of [-worldW, 0, worldW]) {
         const drawX = originRelX + tileShift;
         if (drawX + worldW < -w / (2 * zoom) - 100 || drawX > w / (2 * zoom) + 100) continue;
         ctx.drawImage(preview, drawX, 0, worldW, worldH);
       }
+    }
+
+    // High-resolution procedural terrain layer matching MiniMap coastlines & elevation 1:1
+    if (zoom >= 0.00045) {
+      const visHalfW = w / (2 * zoom);
+      const visHalfH = h / (2 * zoom);
+      const targetHalfW = Math.min(worldW * 0.46, visHalfW * 1.45);
+      const targetHalfH = Math.min(worldH * 0.46, visHalfH * 1.45);
+      const imageReady = worldMapProvider.isImageReady();
+      const cached = localTerrainPatchRef.current;
+
+      const needsResample =
+        !cached ||
+        cached.imageReady !== imageReady ||
+        Math.abs(shortestWorldDeltaX(offset.x, cached.centerX)) > cached.halfW * 0.28 ||
+        Math.abs(offset.y - cached.centerY) > targetHalfH * 0.28 ||
+        zoom / cached.zoom > 1.35 ||
+        cached.zoom / zoom > 1.35;
+
+      if (needsResample) {
+        const gridW = 180;
+        const gridH = 108;
+        const patchCanvas = cached?.canvas ?? document.createElement('canvas');
+        if (patchCanvas.width !== gridW || patchCanvas.height !== gridH) {
+          patchCanvas.width = gridW;
+          patchCanvas.height = gridH;
+        }
+        const pCtx = patchCanvas.getContext('2d');
+        if (pCtx) {
+          const minY = Math.max(0, offset.y - targetHalfH);
+          const maxY = Math.min(worldH, offset.y + targetHalfH);
+          const patchW = targetHalfW * 2;
+          const patchH = Math.max(100, maxY - minY);
+          const imgData = pCtx.createImageData(gridW, gridH);
+          const data = imgData.data;
+          const gradStepM = Math.max(8, Math.min(900, (patchW / gridW) * 0.65));
+          const shadeScale = zoom >= 0.08 ? 52 : zoom >= 0.01 ? 42 : 28;
+
+          for (let py = 0; py < gridH; py++) {
+            const wy = Math.min(worldH - 1, Math.max(0, minY + ((py + 0.5) / gridH) * patchH));
+            for (let px = 0; px < gridW; px++) {
+              const wx = wrapWorldX(offset.x - targetHalfW + ((px + 0.5) / gridW) * patchW);
+              const sample = worldMapProvider.getClimateAndBiomeAt(wx, wy);
+              const elev = sample.elevationMeters;
+              let r = 8;
+              let g = 52;
+              let b = 80;
+
+              if (sample.isInlandWater) {
+                r = 18;
+                g = 154;
+                b = 122;
+              } else if (sample.isWater) {
+                if (elev > -18) {
+                  const t = Math.max(0, Math.min(1, (elev + 18) / 18));
+                  r = Math.round(18 + t * 28);
+                  g = Math.round(112 + t * 52);
+                  b = Math.round(146 + t * 44);
+                } else {
+                  const t = Math.max(0, Math.min(1, (elev + 185) / 167));
+                  r = Math.round(6 + t * 14);
+                  g = Math.round(44 + t * 54);
+                  b = Math.round(74 + t * 56);
+                }
+              } else {
+                switch (sample.zone) {
+                  case 'COASTAL':
+                    r = 236;
+                    g = 212;
+                    b = 148;
+                    break;
+                  case 'TROPICAL':
+                    r = 76;
+                    g = 172;
+                    b = 76;
+                    break;
+                  case 'ARID':
+                    r = 216;
+                    g = 178;
+                    b = 112;
+                    break;
+                  case 'TEMPERATE':
+                    r = 122;
+                    g = 192;
+                    b = 92;
+                    break;
+                  case 'BOREAL':
+                    r = 76;
+                    g = 130;
+                    b = 88;
+                    break;
+                  case 'ALPINE':
+                    if (elev >= 2450 || Math.abs(sample.lat) >= 71) {
+                      r = 220;
+                      g = 228;
+                      b = 236;
+                    } else {
+                      r = 136;
+                      g = 114;
+                      b = 102;
+                    }
+                    break;
+                }
+
+                if (sample.zone !== 'ALPINE' && elev > 550) {
+                  const rockT = Math.min(0.68, (elev - 550) / 1300);
+                  r = Math.round(r * (1 - rockT) + 162 * rockT);
+                  g = Math.round(g * (1 - rockT) + 122 * rockT);
+                  b = Math.round(b * (1 - rockT) + 84 * rockT);
+                }
+
+                const grad = worldMapProvider.getTerrainGradientAt(wx, wy, gradStepM);
+                const shade = Math.max(
+                  -34,
+                  Math.min(34, Math.round((-grad.gx * 0.72 - grad.gy * 0.72) * shadeScale))
+                );
+                r = Math.max(0, Math.min(255, r + shade));
+                g = Math.max(0, Math.min(255, g + shade));
+                b = Math.max(0, Math.min(255, b + shade));
+              }
+
+              const idx = (py * gridW + px) * 4;
+              data[idx] = r;
+              data[idx + 1] = g;
+              data[idx + 2] = b;
+              data[idx + 3] = 255;
+            }
+          }
+          pCtx.putImageData(imgData, 0, 0);
+          localTerrainPatchRef.current = {
+            canvas: patchCanvas,
+            centerX: offset.x,
+            centerY: offset.y,
+            minY,
+            maxY,
+            halfW: targetHalfW,
+            zoom,
+            imageReady,
+          };
+        }
+      }
+
+      const activePatch = localTerrainPatchRef.current;
+      if (activePatch) {
+        const relPatchCenterX = shortestWorldDeltaX(offset.x, activePatch.centerX);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(
+          activePatch.canvas,
+          relPatchCenterX - activePatch.halfW,
+          activePatch.minY,
+          activePatch.halfW * 2,
+          Math.max(100, activePatch.maxY - activePatch.minY)
+        );
+      }
+    }
+
+    if (preview) {
       // Subtle chart contrast wash so overlays stay readable
-      ctx.fillStyle = 'rgba(4, 16, 26, 0.22)';
+      ctx.fillStyle = 'rgba(4, 16, 26, 0.16)';
       ctx.fillRect(-w / (2 * zoom) - 100, 0, w / zoom + 200, worldH);
     }
 
@@ -447,6 +615,8 @@ export const MapModal: React.FC<MapModalProps> = ({
 
         if (discovered) {
           if (isOwned || island.specialZone) {
+            const tx = island.fortPos ? shortestWorldDeltaX(offset.x, island.fortPos.x) : rx;
+            const ty = island.fortPos ? island.fortPos.y : island.centerY;
             ctx.strokeStyle =
               island.specialZone === 'CITY'
                 ? '#38BDF8'
@@ -456,12 +626,9 @@ export const MapModal: React.FC<MapModalProps> = ({
                 ? '#E879F9'
                 : `${factionInfo.color}AA`;
             ctx.lineWidth = (isAtWar ? 2.5 : 1.5) / zoom;
-            ctx.strokeRect(
-              rx - SECTOR_SIZE * 0.5,
-              island.centerY - SECTOR_SIZE * 0.5,
-              SECTOR_SIZE,
-              SECTOR_SIZE
-            );
+            ctx.beginPath();
+            ctx.arc(tx, ty, SECTOR_SIZE * 0.36, 0, Math.PI * 2);
+            ctx.stroke();
           }
 
           if (zoom >= 0.025) {
@@ -644,14 +811,15 @@ export const MapModal: React.FC<MapModalProps> = ({
 
     // Custom User Waypoint Pin + shortest wrap-around route line
     if (mapPin) {
-      const pinRelX = centerRelX + shortestWorldDeltaX(centerPos.x, mapPin.x);
+      const routeEndRelX = centerRelX + shortestWorldDeltaX(centerPos.x, mapPin.x);
+      const pinRelX = shortestWorldDeltaX(offset.x, mapPin.x);
       ctx.save();
       ctx.setLineDash([8 / zoom, 7 / zoom]);
       ctx.strokeStyle = 'rgba(244, 63, 94, 0.78)';
       ctx.lineWidth = 2 / zoom;
       ctx.beginPath();
       ctx.moveTo(centerRelX, centerPos.y);
-      ctx.lineTo(pinRelX, mapPin.y);
+      ctx.lineTo(routeEndRelX, mapPin.y);
       ctx.stroke();
       ctx.setLineDash([]);
 
@@ -840,7 +1008,7 @@ export const MapModal: React.FC<MapModalProps> = ({
                               type="button"
                               onClick={() => {
                                 applyOffset({ x: harbor.x, y: harbor.y });
-                                applyZoom(Math.max(zoomRef.current, 0.04));
+                                applyZoom(Math.max(zoomRef.current, 0.08));
                                 setHarborsMenuOpen(false);
                               }}
                               title={isEn ? 'Locate' : 'Göster'}
@@ -1438,7 +1606,7 @@ export const MapModal: React.FC<MapModalProps> = ({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => {
                 applyOffset({ x: activeCenter.x, y: activeCenter.y });
-                applyZoom(Math.max(zoomRef.current, 0.04));
+                applyZoom(Math.max(zoomRef.current, 0.12));
               }}
               aria-label={isEn ? 'Center on Player' : 'Konumuma Odaklan'}
               title={isEn ? 'Center on Player' : 'Konumuma Odaklan'}

@@ -720,31 +720,110 @@ export default function App() {
   }, [activeModal]);
 
   useEffect(() => {
-    if (initialSave) return;
     let cancelled = false;
     void worldMapProvider.whenReady().then(() => {
-      if (cancelled || phaseRef.current === 'PLAYING' || onlineActiveRef.current) return;
-      const spawn = worldMapProvider.pickRandomCoastalSpawn(saveRef.current.worldSeed);
+      if (cancelled || onlineActiveRef.current) return;
+      clearRenderCaches();
+      const sim = simRef.current;
+      const current = saveRef.current;
+
+      const isFreshUnplayed =
+        !initialSave &&
+        sim.playTimeSec < 5 &&
+        current.treasuresFoundCount === 0 &&
+        current.openedTreasureIds.length === 0;
+      const playerOnBadTile =
+        !sim.isSailing &&
+        (worldMapProvider.isWaterAt(sim.playerX, sim.playerY) ||
+          worldMapProvider.isInlandWaterAt(sim.playerX, sim.playerY) ||
+          !worldMapProvider.isWalkableAt(sim.playerX, sim.playerY));
+      const boatStranded =
+        !worldMapProvider.isWaterAt(sim.boatX, sim.boatY) ||
+        worldMapProvider.isInlandWaterAt(sim.boatX, sim.boatY);
+
+      if (!isFreshUnplayed && !playerOnBadTile && !boatStranded) {
+        return;
+      }
+
+      const spawn = isFreshUnplayed
+        ? worldMapProvider.pickRandomCoastalSpawn(current.worldSeed)
+        : worldMapProvider.findNearestCoastalSpot(
+            sim.isSailing ? sim.boatX : sim.playerX,
+            sim.isSailing ? sim.boatY : sim.playerY,
+            120
+          );
       const sx = Math.floor(wrapWorldX(spawn.playerX) / WORLD_CONFIG.REGION_SIZE_METERS);
       const sy = Math.floor(clampWorldY(spawn.playerY) / WORLD_CONFIG.REGION_SIZE_METERS);
       const regionId = `island_${sx}_${sy}`;
-      const sim = simRef.current;
 
-      sim.playerX = spawn.playerX;
-      sim.playerY = spawn.playerY;
-      sim.playerAngle = spawn.boatAngle;
-      sim.boatX = spawn.boatX;
-      sim.boatY = spawn.boatY;
-      sim.boatAngle = spawn.boatAngle;
-      sim.cameraX = spawn.playerX;
-      sim.cameraY = spawn.playerY;
+      const nextPlayerX = sim.isSailing ? spawn.boatX : spawn.playerX;
+      const nextPlayerY = sim.isSailing ? spawn.boatY : spawn.playerY;
+      const nextPlayerAngle = sim.isSailing ? spawn.boatAngle : spawn.coastAngle;
+
+      if (isFreshUnplayed || playerOnBadTile) {
+        sim.playerX = nextPlayerX;
+        sim.playerY = nextPlayerY;
+        sim.playerAngle = nextPlayerAngle;
+        sim.cameraX = nextPlayerX;
+        sim.cameraY = nextPlayerY;
+      }
+      if (isFreshUnplayed || playerOnBadTile || boatStranded) {
+        sim.boatX = spawn.boatX;
+        sim.boatY = spawn.boatY;
+        sim.boatAngle = spawn.boatAngle;
+        sim.boatVx = 0;
+        sim.boatVy = 0;
+        sim.boatSpeedRatio = 0;
+        if (sim.isSailing) {
+          sim.cameraX = spawn.boatX;
+          sim.cameraY = spawn.boatY;
+        }
+      }
+
+      sim.allySoldiers.forEach((sol, idx) => {
+        const a = (idx / Math.max(1, sim.allySoldiers.length)) * Math.PI * 2;
+        const r = 1.6 + (idx % 3) * 0.9;
+        const candX = wrapWorldX(spawn.playerX + Math.cos(a) * r);
+        const candY = clampWorldY(spawn.playerY + Math.sin(a) * r);
+        const ok =
+          !worldMapProvider.isWaterAt(candX, candY) &&
+          !worldMapProvider.isInlandWaterAt(candX, candY) &&
+          worldMapProvider.isWalkableAt(candX, candY);
+        sol.x = ok ? candX : spawn.playerX;
+        sol.y = ok ? candY : spawn.playerY;
+        sol.roamTarget = undefined;
+      });
+
+      sim.allyShips.forEach((sh, idx) => {
+        const a = spawn.coastAngle + (idx % 2 === 0 ? 0.7 : -0.7);
+        const d = 10 + Math.floor(idx / 2) * 3;
+        sh.x = wrapWorldX(spawn.boatX + Math.cos(a) * d);
+        sh.y = clampWorldY(spawn.boatY + Math.sin(a) * d);
+        sh.patrolTarget = undefined;
+      });
 
       setSave((prev) => {
+        const nextDiscovered = isFreshUnplayed
+          ? [regionId]
+          : prev.discoveredIslandIds.includes(regionId)
+          ? prev.discoveredIslandIds
+          : [...prev.discoveredIslandIds, regionId];
         const next: SaveData = {
           ...prev,
-          discoveredIslandIds: [regionId],
-          player: { ...prev.player, x: spawn.playerX, y: spawn.playerY, angle: spawn.boatAngle },
-          boat: { ...prev.boat, x: spawn.boatX, y: spawn.boatY, angle: spawn.boatAngle },
+          discoveredIslandIds: nextDiscovered,
+          player: {
+            ...prev.player,
+            x: sim.playerX,
+            y: sim.playerY,
+            angle: sim.playerAngle,
+            isSailing: sim.isSailing,
+          },
+          boat: {
+            ...prev.boat,
+            x: sim.boatX,
+            y: sim.boatY,
+            angle: sim.boatAngle,
+          },
         };
         saveRef.current = next;
         return next;
@@ -1208,20 +1287,59 @@ export default function App() {
 
   const applySaveSnapshotToSim = useCallback((nextSave: SaveData, resetWorldEntities: boolean) => {
     const sim = simRef.current;
-    sim.playerX = nextSave.player.x;
-    sim.playerY = nextSave.player.y;
-    sim.playerAngle = nextSave.player.angle;
+    let pX = nextSave.player.x;
+    let pY = nextSave.player.y;
+    let pAngle = nextSave.player.angle;
+    let bX = nextSave.boat.x;
+    let bY = nextSave.boat.y;
+    let bAngle = nextSave.boat.angle;
+    const isSailing = nextSave.player.isSailing;
+
+    if (worldMapProvider.isImageReady()) {
+      const playerBad =
+        !isSailing &&
+        (worldMapProvider.isWaterAt(pX, pY) ||
+          worldMapProvider.isInlandWaterAt(pX, pY) ||
+          !worldMapProvider.isWalkableAt(pX, pY));
+      const boatBad =
+        !worldMapProvider.isWaterAt(bX, bY) || worldMapProvider.isInlandWaterAt(bX, bY);
+      if (playerBad || boatBad) {
+        const safe = worldMapProvider.findNearestCoastalSpot(
+          isSailing ? bX : pX,
+          isSailing ? bY : pY,
+          120
+        );
+        if (playerBad) {
+          pX = safe.playerX;
+          pY = safe.playerY;
+          pAngle = safe.coastAngle;
+        }
+        if (boatBad) {
+          bX = safe.boatX;
+          bY = safe.boatY;
+          bAngle = safe.boatAngle;
+          if (isSailing) {
+            pX = safe.boatX;
+            pY = safe.boatY;
+          }
+        }
+      }
+    }
+
+    sim.playerX = pX;
+    sim.playerY = pY;
+    sim.playerAngle = pAngle;
     sim.playerHp = nextSave.playerHp;
-    sim.isSailing = nextSave.player.isSailing;
-    sim.boatX = nextSave.boat.x;
-    sim.boatY = nextSave.boat.y;
-    sim.boatAngle = nextSave.boat.angle;
+    sim.isSailing = isSailing;
+    sim.boatX = bX;
+    sim.boatY = bY;
+    sim.boatAngle = bAngle;
     sim.boatHp = nextSave.boatHp;
     sim.boatVx = 0;
     sim.boatVy = 0;
     sim.boatSpeedRatio = 0;
-    sim.cameraX = nextSave.player.isSailing ? nextSave.boat.x : nextSave.player.x;
-    sim.cameraY = nextSave.player.isSailing ? nextSave.boat.y : nextSave.player.y;
+    sim.cameraX = isSailing ? bX : pX;
+    sim.cameraY = isSailing ? bY : pY;
     sim.allyShips = buildInitialEscortShips(nextSave);
     sim.allySoldiers = buildInitialSoldiers(nextSave);
     pendingSyncRef.current.rosterDirty = false;
@@ -2080,7 +2198,7 @@ export default function App() {
             !worldMapProvider.isWaterAt(tx, ty) &&
             !worldMapProvider.isInlandWaterAt(tx, ty) &&
             worldMapProvider.isWalkableAt(tx, ty) &&
-            worldMapProvider.getElevationAt(tx, ty) >= 0.8
+            worldMapProvider.getElevationAt(tx, ty) >= 0.25
           ) {
             const isl =
               nearby.find((cand) => isPointOnIsland(cand, tx, ty, 0)) ??
@@ -2122,7 +2240,7 @@ export default function App() {
       if (sim.activeCave) {
         sim.activeCave = null;
       }
-      const spot = worldMapProvider.findNearestCoastalSpot(harbor.x, harbor.y, 45);
+      const spot = worldMapProvider.findNearestCoastalSpot(harbor.x, harbor.y, 120);
       const destX = sim.isSailing ? spot.boatX : spot.playerX;
       const destY = sim.isSailing ? spot.boatY : spot.playerY;
 
@@ -2134,7 +2252,7 @@ export default function App() {
       sim.boatSpeedRatio = 0;
       sim.playerX = destX;
       sim.playerY = destY;
-      sim.playerAngle = spot.boatAngle;
+      sim.playerAngle = sim.isSailing ? spot.boatAngle : spot.coastAngle;
       sim.cameraX = destX;
       sim.cameraY = destY;
       sim.enemies = [];
@@ -2145,9 +2263,15 @@ export default function App() {
 
       sim.allySoldiers.forEach((sol, idx) => {
         const a = (idx / Math.max(1, sim.allySoldiers.length)) * Math.PI * 2;
-        const r = (20 + (idx % 4) * 14) * U2M;
-        sol.x = wrapWorldX(destX + Math.cos(a) * r);
-        sol.y = clampWorldY(destY + Math.sin(a) * r);
+        const r = 1.6 + (idx % 3) * 0.9;
+        const candX = wrapWorldX(spot.playerX + Math.cos(a) * r);
+        const candY = clampWorldY(spot.playerY + Math.sin(a) * r);
+        const ok =
+          !worldMapProvider.isWaterAt(candX, candY) &&
+          !worldMapProvider.isInlandWaterAt(candX, candY) &&
+          worldMapProvider.isWalkableAt(candX, candY);
+        sol.x = ok ? candX : spot.playerX;
+        sol.y = ok ? candY : spot.playerY;
         sol.roamTarget = undefined;
         sol.roamWaitUntil = 0;
       });
@@ -3314,7 +3438,7 @@ export default function App() {
     const shipSpec = getShipClass(saveRef.current.upgrades.boatLevel);
 
     if (!sim.isSailing) {
-      if (worldDistance(sim.playerX, sim.playerY, sim.boatX, sim.boatY) <= (125 + (shipSpec.hullRadius - 20)) * U2M) {
+      if (worldDistance(sim.playerX, sim.playerY, sim.boatX, sim.boatY) <= (150 + (shipSpec.hullRadius - 20)) * U2M) {
         sim.isSailing = true;
         sim.boatVx = 0;
         sim.boatVy = 0;
@@ -3333,7 +3457,7 @@ export default function App() {
       const disembark = findBestDisembarkSpot(
         sim.boatX,
         sim.boatY,
-        (95 + (shipSpec.hullRadius - 20)) * U2M
+        (130 + (shipSpec.hullRadius - 20)) * U2M
       );
       if (disembark) {
         const { island: shoreIsland, landX, landY, coastAngle } = disembark;
@@ -4294,6 +4418,7 @@ export default function App() {
   const handleStartWithSeed = useCallback(
     (seed: number) => {
       if (onlineActiveRef.current) return;
+      clearRenderCaches();
       const fresh = createInitialSave(seed);
       worldManagerRef.current.setOnlineMode(false);
       worldManagerRef.current.setSeed(fresh.worldSeed);
@@ -4304,7 +4429,7 @@ export default function App() {
       fresh.discoveredIslandIds = [`island_${sx}_${sy}`];
       fresh.player.x = spawn.playerX;
       fresh.player.y = spawn.playerY;
-      fresh.player.angle = spawn.boatAngle;
+      fresh.player.angle = spawn.coastAngle;
       fresh.boat.x = spawn.boatX;
       fresh.boat.y = spawn.boatY;
       fresh.boat.angle = spawn.boatAngle;
@@ -8133,9 +8258,9 @@ export default function App() {
       const nearBoat =
         !sim.isSailing &&
         worldDistance(sim.playerX, sim.playerY, sim.boatX, sim.boatY) <=
-          (125 + (activeShipSpec.hullRadius - 20)) * U2M;
+          (150 + (activeShipSpec.hullRadius - 20)) * U2M;
       const nearShore = sim.isSailing
-        ? findNearestShoreIsland(sim.boatX, sim.boatY, (95 + (activeShipSpec.hullRadius - 20)) * U2M)
+        ? findNearestShoreIsland(sim.boatX, sim.boatY, (130 + (activeShipSpec.hullRadius - 20)) * U2M)
         : null;
       const postStandingIsl = !sim.isSailing ? findStandingIsland(sim.playerX, sim.playerY) : null;
       const nearDock =
@@ -9037,7 +9162,7 @@ export default function App() {
     fresh.discoveredIslandIds = [`island_${sx}_${sy}`];
     fresh.player.x = spawn.playerX;
     fresh.player.y = spawn.playerY;
-    fresh.player.angle = spawn.boatAngle;
+    fresh.player.angle = spawn.coastAngle;
     fresh.boat.x = spawn.boatX;
     fresh.boat.y = spawn.boatY;
     fresh.boat.angle = spawn.boatAngle;
@@ -9485,6 +9610,55 @@ export default function App() {
             onlineActiveRef.current = false;
             setOnlineActive(false);
             worldManagerRef.current.setOnlineMode(false);
+            const sim = simRef.current;
+            const playerInvalid =
+              !sim.isSailing &&
+              (worldMapProvider.isWaterAt(sim.playerX, sim.playerY) ||
+                worldMapProvider.isInlandWaterAt(sim.playerX, sim.playerY) ||
+                !worldMapProvider.isWalkableAt(sim.playerX, sim.playerY));
+            const boatInvalid =
+              !worldMapProvider.isWaterAt(sim.boatX, sim.boatY) ||
+              worldMapProvider.isInlandWaterAt(sim.boatX, sim.boatY);
+            if (playerInvalid || boatInvalid) {
+              const spot = worldMapProvider.findNearestCoastalSpot(
+                sim.isSailing ? sim.boatX : sim.playerX,
+                sim.isSailing ? sim.boatY : sim.playerY,
+                120
+              );
+              if (playerInvalid) {
+                sim.playerX = spot.playerX;
+                sim.playerY = spot.playerY;
+                sim.playerAngle = spot.coastAngle;
+                sim.cameraX = spot.playerX;
+                sim.cameraY = spot.playerY;
+              }
+              if (boatInvalid) {
+                sim.boatX = spot.boatX;
+                sim.boatY = spot.boatY;
+                sim.boatAngle = spot.boatAngle;
+                if (sim.isSailing) {
+                  sim.playerX = spot.boatX;
+                  sim.playerY = spot.boatY;
+                  sim.cameraX = spot.boatX;
+                  sim.cameraY = spot.boatY;
+                }
+              }
+              commitSave((prev) => ({
+                ...prev,
+                player: {
+                  ...prev.player,
+                  x: sim.playerX,
+                  y: sim.playerY,
+                  angle: sim.playerAngle,
+                },
+                boat: {
+                  ...prev.boat,
+                  x: sim.boatX,
+                  y: sim.boatY,
+                  angle: sim.boatAngle,
+                },
+              }));
+            }
             setPhase('PLAYING');
           }}
           onOpenOnline={() => {

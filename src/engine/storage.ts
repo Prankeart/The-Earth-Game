@@ -112,13 +112,13 @@ export function createInitialSave(worldSeed?: number): SaveData {
     player: {
       x: spawn.playerX,
       y: spawn.playerY,
-      angle: spawn.boatAngle,
+      angle: spawn.coastAngle,
       isSailing: false,
     },
     boat: {
       x: spawn.boatX,
       y: spawn.boatY,
-      angle: spawn.boatAngle + Math.PI * 0.5,
+      angle: spawn.boatAngle,
     },
   };
 }
@@ -170,8 +170,8 @@ export function normalizeSaveData(rawObj: unknown): SaveData | null {
       finalBoatX = migratedSpawn.boatX;
       finalBoatY = migratedSpawn.boatY;
       finalIsSailing = false;
-      finalAngle = migratedSpawn.boatAngle;
-      finalBoatAngle = migratedSpawn.boatAngle + Math.PI * 0.5;
+      finalAngle = migratedSpawn.coastAngle;
+      finalBoatAngle = migratedSpawn.boatAngle;
     }
 
     const startRegionId = getRegionIdForCoords(finalPlayerX, finalPlayerY);

@@ -63,8 +63,7 @@ export function createProfileForSlot(
   slot: StarterSlot,
   worldManager: WorldManager
 ): PlayerProfileLedger {
-  const island = worldManager.addStarterSlot(slot);
-  const dockAngle = island.traderDock?.angle ?? Math.atan2(-slot.centerY, -slot.centerX);
+  worldManager.addStarterSlot(slot);
   const coast = worldMapProvider.findNearestCoastalSpot(slot.centerX, slot.centerY, 320);
   const playerX = coast.playerX;
   const playerY = coast.playerY;
@@ -124,13 +123,13 @@ export function createProfileForSlot(
     player: {
       x: playerX,
       y: playerY,
-      angle: dockAngle,
+      angle: coast.coastAngle,
       isSailing: false,
     },
     boat: {
       x: boatX,
       y: boatY,
-      angle: dockAngle + Math.PI * 0.5,
+      angle: coast.boatAngle,
     },
     lastSeenAt: Date.now(),
   };
