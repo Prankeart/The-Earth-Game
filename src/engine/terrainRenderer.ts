@@ -2,10 +2,26 @@ import { clamp } from '../utils/prng';
 import { WORLD_CONFIG, worldToLatLon, wrapWorldX } from './worldConfig';
 import { worldMapProvider } from './worldMapProvider';
 
-const TILE_SIZE_M = WORLD_CONFIG.TERRAIN_TILE_SIZE_METERS; // 128m
-const TILE_PX = WORLD_CONFIG.TERRAIN_TILE_PX; // 128 px (1 px/m crisp procedural texture)
+const TILE_SIZE_M = WORLD_CONFIG.TERRAIN_TILE_SIZE_METERS; // 64m
+const TILE_PX = WORLD_CONFIG.TERRAIN_TILE_PX; // 192 px (3 px/m)
+const LOW_LOD_PX = 64; // 1 px/m smooth placeholder while streaming
 const MAX_CACHED_TILES = WORLD_CONFIG.TERRAIN_MAX_CACHED_TILES;
-const MAX_BAKES_PER_FRAME = 3;
+const MAX_BAKES_PER_FRAME = 4;
+
+// 1m-spaced elevation grid with 1m overlap border [-1 .. TILE_SIZE_M + 1] => 67 x 67
+const ELEV_GRID_PAD = 1;
+const ELEV_GRID_DIM = TILE_SIZE_M + 1 + ELEV_GRID_PAD * 2; // 67
+const INLAND_GRID_STEP = 2; // 2m spacing across [0 .. 64] => 33 x 33
+const INLAND_GRID_DIM = TILE_SIZE_M / INLAND_GRID_STEP + 1; // 33
+
+interface ShoreSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  nx: number; // unit outward normal toward water
+  ny: number;
+}
 
 interface CachedTerrainTile {
   key: string;
@@ -14,19 +30,28 @@ interface CachedTerrainTile {
   canvas: HTMLCanvasElement;
   lastUsedFrame: number;
   isFullQuality: boolean;
+  hasWater: boolean;
+  shoreSegments: ShoreSegment[];
 }
 
 const tileCache = new Map<string, CachedTerrainTile>();
 let bakesThisFrame = 0;
 let currentFrameId = 0;
 
-function tileHash(wx: number, wy: number, salt = 0): number {
-  const ix = Math.floor(wx * 1.15);
-  const iy = Math.floor(wy * 1.15);
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function hash2i(ix: number, iy: number, salt = 0): number {
   let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(salt, 1442695041);
   n = (n ^ (n >>> 13)) | 0;
   n = Math.imul(n, 1274126177);
   return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function tileHash(wx: number, wy: number, salt = 0): number {
+  return hash2i(Math.floor(wx * 1.15), Math.floor(wy * 1.15), salt);
 }
 
 function smoothPatchNoise(x: number, y: number, salt = 17): number {
@@ -36,10 +61,32 @@ function smoothPatchNoise(x: number, y: number, salt = 17): number {
   const fy = y - iy;
   const ux = fx * fx * (3 - 2 * fx);
   const uy = fy * fy * (3 - 2 * fy);
-  const a = tileHash(ix, iy, salt);
-  const b = tileHash(ix + 1, iy, salt);
-  const c = tileHash(ix, iy + 1, salt);
-  const d = tileHash(ix + 1, iy + 1, salt);
+  const a = hash2i(ix, iy, salt);
+  const b = hash2i(ix + 1, iy, salt);
+  const c = hash2i(ix, iy + 1, salt);
+  const d = hash2i(ix + 1, iy + 1, salt);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+function periodicSmoothNoise(
+  x: number,
+  y: number,
+  periodX: number,
+  periodY: number,
+  salt: number
+): number {
+  const ix0 = ((Math.floor(x) % periodX) + periodX) % periodX;
+  const iy0 = ((Math.floor(y) % periodY) + periodY) % periodY;
+  const ix1 = (ix0 + 1) % periodX;
+  const iy1 = (iy0 + 1) % periodY;
+  const fx = x - Math.floor(x);
+  const fy = y - Math.floor(y);
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2i(ix0, iy0, salt);
+  const b = hash2i(ix1, iy0, salt);
+  const c = hash2i(ix0, iy1, salt);
+  const d = hash2i(ix1, iy1, salt);
   return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
 }
 
@@ -60,100 +107,72 @@ function lerpColor(
   ];
 }
 
-// Lazily built seamless procedural CanvasPatterns for crisp surface textures (grass, sand, soil, rock)
-interface ProceduralPatterns {
-  grass: CanvasPattern | null;
-  soil: CanvasPattern | null;
-  sand: CanvasPattern | null;
-  rock: CanvasPattern | null;
+// ============================================================================
+// Seamless 128x128 world-anchored procedural surface LUTs (zero tile borders)
+// ============================================================================
+const LUT_SIZE = 128;
+
+interface SurfaceLuts {
+  grass: Float32Array;
+  sand: Float32Array;
+  soil: Float32Array;
+  rock: Float32Array;
+  caustic: Float32Array;
 }
 
-let cachedPatterns: ProceduralPatterns | null = null;
+let cachedSurfaceLuts: SurfaceLuts | null = null;
 
-function createPatternCanvas(
-  size: number,
-  drawFn: (ctx: CanvasRenderingContext2D, s: number) => void
-): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
-  const ctx = c.getContext('2d');
-  if (ctx) drawFn(ctx, size);
-  return c;
-}
+function getSurfaceLuts(): SurfaceLuts {
+  if (cachedSurfaceLuts) return cachedSurfaceLuts;
 
-function getProceduralPatterns(targetCtx: CanvasRenderingContext2D): ProceduralPatterns {
-  if (cachedPatterns) return cachedPatterns;
+  const total = LUT_SIZE * LUT_SIZE;
+  const grass = new Float32Array(total);
+  const sand = new Float32Array(total);
+  const soil = new Float32Array(total);
+  const rock = new Float32Array(total);
+  const caustic = new Float32Array(total);
 
-  const grassCanvas = createPatternCanvas(64, (ctx, s) => {
-    ctx.clearRect(0, 0, s, s);
-    for (let i = 0; i < 64; i++) {
-      const x = tileHash(i * 3.1, i * 7.7, 11) * s;
-      const y = tileHash(i * 5.3, i * 2.9, 23) * s;
-      const h = 2 + tileHash(i, 9, 31) * 2.5;
-      ctx.strokeStyle = i % 2 === 0 ? 'rgba(225, 250, 175, 0.22)' : 'rgba(34, 92, 34, 0.2)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + (i % 3 === 0 ? 1 : -1), y - h);
-      ctx.stroke();
+  for (let y = 0; y < LUT_SIZE; y++) {
+    const ny = (y / LUT_SIZE) * Math.PI * 2;
+    const uy = y / LUT_SIZE;
+    for (let x = 0; x < LUT_SIZE; x++) {
+      const nx = (x / LUT_SIZE) * Math.PI * 2;
+      const ux = x / LUT_SIZE;
+      const idx = y * LUT_SIZE + x;
+
+      // Grass: gentle blades + meadow mottling (exact integer periods)
+      const gWave = periodicSmoothNoise(ux * 24, uy * 32, 24, 32, 11) - 0.5;
+      const gTuft = periodicSmoothNoise(ux * 48, uy * 64, 48, 64, 19) - 0.5;
+      grass[idx] = gWave * 16 + gTuft * 11;
+
+      // Sand: wind-sculpted diagonal dune ripples + fine quartz sparkles
+      const ripple = Math.sin(nx * 4 + ny * 2 + Math.sin(nx * 2 - ny * 2) * 0.9);
+      const grain = (hash2i(x, y, 71) - 0.5) * 2;
+      sand[idx] = ripple * 6.5 + grain * 5.0;
+
+      // Soil: organic crumbly earth pockets
+      const sBroad = periodicSmoothNoise(ux * 16, uy * 16, 16, 16, 41) - 0.5;
+      const sFine = periodicSmoothNoise(ux * 40, uy * 40, 40, 40, 53) - 0.5;
+      soil[idx] = sBroad * 18 + sFine * 14;
+
+      // Rock: crisp stratified mineral ridges & fractures
+      const strataNoise = periodicSmoothNoise(ux * 12, uy * 12, 12, 12, 97) * 3.1;
+      const strata = Math.abs(Math.sin(nx * 3 - ny * 5 + strataNoise));
+      const grit = (hash2i(x, y, 109) - 0.5) * 14;
+      rock[idx] = (strata - 0.5) * 24 + grit;
+
+      // Water Caustics: luminous Voronoi-like cellular web for shallows & mid-shelf
+      const cx1 = Math.sin(nx * 3 + Math.cos(ny * 2 + nx) * 1.15);
+      const cy1 = Math.cos(ny * 3 - Math.sin(nx * 2 - ny) * 1.15);
+      const c2 = Math.sin(nx * 5 - ny * 4 + Math.sin(ny * 3) * 0.8);
+      const web1 = Math.pow(1 - Math.min(1, Math.abs(cx1 + cy1) * 0.58), 3.2);
+      const web2 = Math.pow(1 - Math.min(1, Math.abs(c2) * 0.85), 2.8);
+      caustic[idx] = clamp(web1 * 0.78 + web2 * 0.45, 0, 1);
     }
-  });
+  }
 
-  const soilCanvas = createPatternCanvas(64, (ctx, s) => {
-    ctx.clearRect(0, 0, s, s);
-    for (let i = 0; i < 72; i++) {
-      const x = tileHash(i * 4.7, i * 1.9, 41) * s;
-      const y = tileHash(i * 6.1, i * 8.3, 53) * s;
-      const r = 0.7 + tileHash(i, 3, 61) * 1.1;
-      ctx.fillStyle = i % 3 === 0 ? 'rgba(255, 240, 205, 0.18)' : 'rgba(88, 56, 28, 0.22)';
-      ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  });
-
-  const sandCanvas = createPatternCanvas(64, (ctx, s) => {
-    ctx.clearRect(0, 0, s, s);
-    ctx.strokeStyle = 'rgba(255, 248, 220, 0.22)';
-    ctx.lineWidth = 1;
-    for (let y = 6; y < s; y += 12) {
-      ctx.beginPath();
-      ctx.moveTo(0, y);
-      ctx.bezierCurveTo(s * 0.33, y - 2, s * 0.66, y + 2, s, y);
-      ctx.stroke();
-    }
-    for (let i = 0; i < 42; i++) {
-      const x = tileHash(i * 2.3, i * 9.1, 71) * s;
-      const y = tileHash(i * 7.7, i * 3.3, 83) * s;
-      ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 250, 230, 0.28)' : 'rgba(182, 144, 82, 0.22)';
-      ctx.fillRect(x, y, 1.2, 1.2);
-    }
-  });
-
-  const rockCanvas = createPatternCanvas(64, (ctx, s) => {
-    ctx.clearRect(0, 0, s, s);
-    for (let i = 0; i < 24; i++) {
-      const x = tileHash(i * 5.9, i * 2.1, 97) * s;
-      const y = tileHash(i * 3.7, i * 6.7, 103) * s;
-      const len = 4 + tileHash(i, 12, 109) * 6;
-      const ang = -0.65 + (tileHash(i, 4, 113) - 0.5) * 0.5;
-      ctx.strokeStyle = i % 2 === 0 ? 'rgba(255, 245, 235, 0.16)' : 'rgba(30, 22, 18, 0.26)';
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len);
-      ctx.stroke();
-    }
-  });
-
-  cachedPatterns = {
-    grass: targetCtx.createPattern(grassCanvas, 'repeat'),
-    soil: targetCtx.createPattern(soilCanvas, 'repeat'),
-    sand: targetCtx.createPattern(sandCanvas, 'repeat'),
-    rock: targetCtx.createPattern(rockCanvas, 'repeat'),
-  };
-  return cachedPatterns;
+  cachedSurfaceLuts = { grass, sand, soil, rock, caustic };
+  return cachedSurfaceLuts;
 }
 
 const LIGHT_LEN = Math.hypot(
@@ -172,7 +191,7 @@ interface TileClimateGrid {
 }
 
 function sampleTileClimateGrid(baseWx: number, baseWy: number): TileClimateGrid {
-  const dim = 5; // 5x5 grid across 128m tile (32m spacing) -> ultra-fast bilinear interpolation
+  const dim = 5;
   const moisture = new Float32Array(dim * dim);
   const coastFactor = new Float32Array(dim * dim);
   const span = TILE_SIZE_M / (dim - 1);
@@ -209,56 +228,109 @@ function bilerpGrid(grid: Float32Array, dim: number, u: number, v: number): numb
   );
 }
 
-type TileDominantSurface = 'WATER' | 'GRASS' | 'SOIL' | 'SAND' | 'ROCK' | 'MUD';
+// Smooth bilinear sample on the padded 67x67 1m elevation grid (mx, my in [-1 .. 65])
+function sampleElevGrid(elevGrid: Float32Array, mx: number, my: number): number {
+  const gx = clamp(mx + ELEV_GRID_PAD, 0, ELEV_GRID_DIM - 1.0001);
+  const gy = clamp(my + ELEV_GRID_PAD, 0, ELEV_GRID_DIM - 1.0001);
+  const x0 = Math.floor(gx);
+  const y0 = Math.floor(gy);
+  const fx = gx - x0;
+  const fy = gy - y0;
+  const i00 = y0 * ELEV_GRID_DIM + x0;
+  const i10 = i00 + 1;
+  const i01 = i00 + ELEV_GRID_DIM;
+  const i11 = i01 + 1;
+  return (
+    elevGrid[i00] * (1 - fx) * (1 - fy) +
+    elevGrid[i10] * fx * (1 - fy) +
+    elevGrid[i01] * (1 - fx) * fy +
+    elevGrid[i11] * fx * fy
+  );
+}
 
-function sampleTerrainPixelColor(
+function sampleOceanColor(
   wx: number,
   wy: number,
+  elev: number,
+  causticLutVal: number
+): [number, number, number] {
+  // Multi-scale coherent seabed & current variation so deep sea is never flat
+  const currentSwell = smoothPatchNoise(wx * 0.022, wy * 0.022, 401);
+  const seabedMottle = smoothPatchNoise(wx * 0.095, wy * 0.095, 433);
+  const reefNoise = smoothPatchNoise(wx * 0.24, wy * 0.24, 467);
+
+  let r: number;
+  let g: number;
+  let b: number;
+
+  if (elev > -1.8) {
+    // Translucent crystal surf wash hugging the beach edge
+    const t = smoothstep(-1.8, 0.25, elev);
+    [r, g, b] = lerpColor(58, 200, 214, 186, 244, 244, t);
+  } else if (elev > -10) {
+    // Luminous turquoise-aqua lagoon & submerged sandbars
+    const t = smoothstep(-10, -1.8, elev);
+    [r, g, b] = lerpColor(24, 146, 182, 58, 200, 214, t);
+  } else if (elev > -36) {
+    // Vibrant continental shelf cerulean
+    const t = smoothstep(-36, -10, elev);
+    [r, g, b] = lerpColor(13, 92, 138, 24, 146, 182, t);
+  } else if (elev > -145) {
+    // Mid oceanic sapphire
+    const t = smoothstep(-145, -36, elev);
+    [r, g, b] = lerpColor(8, 56, 98, 13, 92, 138, t);
+  } else {
+    // Deep pelagic abyssal blue
+    const t = clamp((elev + 320) / 175, 0, 1);
+    [r, g, b] = lerpColor(6, 40, 76, 8, 56, 98, t);
+  }
+
+  // Subtle bathymetric contour step highlights (-7m, -20m) for volumetric depth perception
+  const shelfBand = Math.exp(-Math.pow((elev + 7.5) / 1.4, 2)) * 9;
+  const dropBand = Math.exp(-Math.pow((elev + 22) / 3.0, 2)) * -7;
+
+  // Seabed sandbar/reef tint in shallows + broad current modulation in deep sea
+  const shallowMask = smoothstep(-45, -2.5, elev);
+  const sandbarTint = (seabedMottle - 0.5) * 22 * shallowMask + (reefNoise - 0.5) * 10 * shallowMask;
+  const deepCurrent = (currentSwell - 0.5) * (12 + 8 * (1 - shallowMask));
+
+  // Sunlit caustic light webs shimmering on shallow & shelf seabed
+  const causticStrength = smoothstep(-36, -1.5, elev) * (1 - smoothstep(-0.6, 0.3, elev) * 0.45);
+  const causticBoost = causticLutVal * causticStrength * 26;
+
+  return [
+    clamp(r + deepCurrent * 0.45 + sandbarTint * 0.85 + causticBoost * 0.65 + shelfBand + dropBand, 0, 255),
+    clamp(g + deepCurrent * 0.85 + sandbarTint * 0.95 + causticBoost * 0.98 + shelfBand * 1.1 + dropBand * 0.8, 0, 255),
+    clamp(b + deepCurrent * 1.05 + sandbarTint * 0.45 + causticBoost * 0.82 + shelfBand * 0.8 + dropBand * 0.4, 0, 255),
+  ];
+}
+
+function sampleInlandWaterColor(
+  wx: number,
+  wy: number,
+  causticLutVal: number
+): [number, number, number] {
+  const ripple = (smoothPatchNoise(wx * 0.24, wy * 0.24, 7) - 0.5) * 18;
+  const shimmer = causticLutVal * 20;
+  return [
+    clamp(22 + ripple * 0.6 + shimmer * 0.55, 0, 255),
+    clamp(168 + ripple * 1.05 + shimmer * 0.95, 0, 255),
+    clamp(150 + ripple * 0.9 + shimmer * 0.85, 0, 255),
+  ];
+}
+
+function sampleLandColor(
+  wx: number,
+  wy: number,
+  elevRaw: number,
+  dzdx: number,
+  dzdy: number,
   moisture: number,
-  coastFactor: number
-): { rgb: [number, number, number]; surface: TileDominantSurface } {
-  const elev = worldMapProvider.getElevationMeters(wx, wy);
-  const inland = worldMapProvider.isInlandWaterAt(wx, wy);
-
-  if (inland) {
-    const ripple = (smoothPatchNoise(wx * 0.28, wy * 0.28, 7) - 0.5) * 14;
-    return {
-      rgb: [
-        clamp(18 + ripple, 0, 255),
-        clamp(172 + ripple * 1.1, 0, 255),
-        clamp(144 + ripple, 0, 255),
-      ],
-      surface: 'WATER',
-    };
-  }
-
-  // Ocean, coastal surf & shallow shelf
-  if (elev <= WORLD_CONFIG.SEA_LEVEL) {
-    if (elev > -2.8) {
-      const foamT = clamp((elev + 2.8) / 2.8, 0, 1);
-      return {
-        rgb: lerpColor(62, 206, 224, 198, 244, 250, foamT),
-        surface: 'WATER',
-      };
-    }
-    if (elev > -26) {
-      const shelfT = clamp((elev + 26) / 23.2, 0, 1);
-      return {
-        rgb: lerpColor(13, 102, 138, 56, 200, 222, shelfT),
-        surface: 'WATER',
-      };
-    }
-    const deepT = clamp((elev + 185) / 159, 0, 1);
-    return {
-      rgb: lerpColor(8, 68, 102, 13, 102, 138, deepT),
-      surface: 'WATER',
-    };
-  }
-
-  // Central finite-difference normal for pronounced 3D top-left hillshade
-  const grad = worldMapProvider.getTerrainGradientAt(wx, wy, 3.2);
-  const dzdx = grad.gx;
-  const dzdy = grad.gy;
+  coastFactor: number,
+  lutIdx: number,
+  luts: SurfaceLuts
+): [number, number, number] {
+  const elev = Math.max(0.05, elevRaw);
   const slopeMag = Math.hypot(dzdx, dzdy);
 
   const reliefScale = WORLD_CONFIG.HILLSHADE_RELIEF_SCALE;
@@ -272,29 +344,17 @@ function sampleTerrainPixelColor(
   const { lat } = worldToLatLon(wx, wy);
   const absLat = Math.abs(lat);
 
-  // Coherent patch variation for organic grass / soil / mud mottling
   const meadowPatch = smoothPatchNoise(wx * 0.085, wy * 0.085, 29);
   const microPatch = smoothPatchNoise(wx * 0.38, wy * 0.38, 67);
-  const grain = (tileHash(wx, wy, 3) - 0.5) * 12;
+  const grain = (tileHash(wx, wy, 3) - 0.5) * 8;
 
-  let r = 136;
-  let g = 202;
-  let b = 96;
-  let surface: TileDominantSurface = 'GRASS';
-
-  // Determine climate soil/grass palette from latitude + moisture + elevation
   const aridWeight =
     absLat >= 16 && absLat <= 35
       ? clamp((0.58 - moisture) / 0.28, 0, 1)
       : clamp((0.30 - moisture) / 0.16, 0, 1) * clamp(1 - (absLat - 42) / 14, 0, 1);
-  const borealWeight = clamp(
-    Math.max((absLat - 52) / 12, (elev - 880) / 360),
-    0,
-    1
-  );
+  const borealWeight = clamp(Math.max((absLat - 52) / 12, (elev - 880) / 360), 0, 1);
   const tropicWeight = clamp((20 - absLat) / 10, 0, 1) * clamp((moisture - 0.36) / 0.28, 0, 1);
 
-  // Base vibrant meadow grass (temperate default) modulated by tropical / boreal / arid belts
   let [gr, gg, gb] = lerpColor(118, 196, 86, 148, 212, 102, meadowPatch);
   if (tropicWeight > 0.01) {
     const [tr, tg, tb] = lerpColor(76, 178, 72, 106, 204, 84, meadowPatch);
@@ -304,16 +364,13 @@ function sampleTerrainPixelColor(
     const [br, bg, bb] = lerpColor(78, 134, 88, 102, 152, 98, meadowPatch);
     [gr, gg, gb] = lerpColor(gr, gg, gb, br, bg, bb, borealWeight);
   }
-  // Warm fertile soil patches inside meadows
+
   const soilPatchT = clamp((microPatch - 0.62) / 0.32, 0, 0.38) * (1 - tropicWeight * 0.5);
   [gr, gg, gb] = lerpColor(gr, gg, gb, 174, 142, 92, soilPatchT);
 
-  // Arid desert / dry steppe blend
   const [ar, ag, ab] = lerpColor(226, 194, 126, 204, 158, 96, meadowPatch * 0.7 + microPatch * 0.3);
-  [r, g, b] = lerpColor(gr, gg, gb, ar, ag, ab, aridWeight);
-  if (aridWeight > 0.55) surface = 'SOIL';
+  let [r, g, b] = lerpColor(gr, gg, gb, ar, ag, ab, aridWeight);
 
-  // Damp coastal / wetland mud band (low elevation + high moisture)
   const mudWeight =
     elev <= 11 && moisture > 0.62
       ? clamp((11 - elev) / 9, 0, 1) * clamp((moisture - 0.62) / 0.24, 0, 1) * clamp((meadowPatch - 0.28) / 0.5, 0, 1)
@@ -321,145 +378,319 @@ function sampleTerrainPixelColor(
   if (mudWeight > 0.05) {
     const [mr, mg, mb] = lerpColor(114, 88, 60, 146, 114, 78, microPatch);
     [r, g, b] = lerpColor(r, g, b, mr, mg, mb, mudWeight * 0.85);
-    if (mudWeight > 0.42) surface = 'MUD';
   }
 
-  // Coastal beach sand band (elev > 0 near shoreline)
-  if (elev <= WORLD_CONFIG.BEACH_MAX_ELEVATION) {
+  let sandWeight = 0;
+  const duneNoise = (smoothPatchNoise(wx * 0.14, wy * 0.14, 151) - 0.5) * 1.35;
+  const effectiveBeachElev = elev + duneNoise * smoothstep(0.3, 1.4, elev);
+  const maxBeachElev = WORLD_CONFIG.BEACH_MAX_ELEVATION;
+  if (effectiveBeachElev <= maxBeachElev) {
+    // Realistic narrow shoreline beach: full golden sand along water edge, blending smoothly into dune grass
     const sandT =
-      elev <= 7.5
+      effectiveBeachElev <= 1.8
         ? 1
-        : clamp(1 - (elev - 7.5) / (WORLD_CONFIG.BEACH_MAX_ELEVATION - 7.5), 0, 1);
-    const wetRim = elev < 2.2 ? clamp((2.2 - elev) / 2.2, 0, 1) : 0;
-    const [sr, sg, sb] = lerpColor(246, 224, 158, 214, 184, 118, wetRim * 0.65);
-    const blend = sandT * clamp(coastFactor * 1.15 + 0.35, 0.35, 1) * (1 - mudWeight * 0.55);
-    [r, g, b] = lerpColor(r, g, b, sr, sg, sb, blend);
-    if (blend > 0.5) surface = 'SAND';
+        : 1 - smoothstep(1.8, maxBeachElev, effectiveBeachElev);
+    const wetRim = elev < 1.1 ? smoothstep(1.1, 0.05, elev) : 0;
+    const [sr, sg, sb] = lerpColor(244, 222, 156, 206, 174, 110, wetRim * 0.65);
+
+    // Prevent sandy beaches from covering steep rocky headlands or high-latitude fjords
+    const slopeSandMask = clamp(1 - (slopeMag - 0.14) / 0.22, 0.08, 1);
+    const latSandMask = clamp(1 - (absLat - 52) / 18, 0.22, 1);
+    const shoreProximityMask =
+      elev < 1.2
+        ? Math.max(smoothstep(1.2, 0.15, elev) * 0.82, clamp((coastFactor - 0.18) / 0.52, 0, 1))
+        : clamp((coastFactor - 0.22) / 0.52, 0, 1);
+
+    sandWeight =
+      sandT *
+      shoreProximityMask *
+      slopeSandMask *
+      latSandMask *
+      (1 - mudWeight * 0.62);
+    [r, g, b] = lerpColor(r, g, b, sr, sg, sb, sandWeight);
   }
 
-  // Foothills / rocky highlands & steep cliff strata
   const slopeRockT = clamp((slopeMag - 0.30) / 0.38, 0, 1);
   const elevRockT = clamp((elev - 680) / 1150, 0, 1);
   const rockMix = clamp(Math.max(slopeRockT * 0.92, elevRockT * 0.88), 0, 1);
   if (rockMix > 0.03) {
     const [rr, rg, rb] = lerpColor(176, 134, 92, 126, 108, 98, clamp((elev - 1100) / 1400, 0, 1));
     [r, g, b] = lerpColor(r, g, b, rr, rg, rb, rockMix);
-    if (rockMix > 0.45) surface = 'ROCK';
   }
 
-  // Alpine snow & cold polar cap peaks
-  const snowT = clamp(
-    Math.max((elev - 2450) / 850, (absLat - 71) / 11),
-    0,
-    1
-  ) * clamp(1 - slopeRockT * 0.55, 0.35, 1);
+  const snowT =
+    clamp(Math.max((elev - 2450) / 850, (absLat - 71) / 11), 0, 1) *
+    clamp(1 - slopeRockT * 0.55, 0.35, 1);
   if (snowT > 0.02) {
     [r, g, b] = lerpColor(r, g, b, 224, 232, 240, snowT);
-    if (snowT > 0.4) surface = 'ROCK';
   }
 
-  // Crevice & cliff edge darkening for crisp 3D depth
   const cliffShade =
     slopeMag > WORLD_CONFIG.MAX_WALKABLE_SLOPE * 0.78
       ? clamp(1 - (slopeMag - WORLD_CONFIG.MAX_WALKABLE_SLOPE * 0.78) * 0.42, 0.62, 1)
       : 1;
-
-  // Gentle altitude ambient lift on sunlit ridges
   const elevLift = clamp(elev / 3200, 0, 0.14);
   const totalShade = hillshade * cliffShade + elevLift;
 
-  return {
-    rgb: [
-      clamp(r * totalShade + grain + (microPatch - 0.5) * 10, 0, 255),
-      clamp(g * totalShade + grain * 0.9 + (microPatch - 0.5) * 9, 0, 255),
-      clamp(b * totalShade + grain * 0.75 + (microPatch - 0.5) * 7, 0, 255),
-    ],
-    surface,
+  // Per-pixel seamless world-anchored micro-texture (zero tile seams)
+  const grassWeight = clamp((1 - aridWeight) * (1 - sandWeight) * (1 - rockMix) * (1 - mudWeight) * (1 - snowT), 0, 1);
+  const soilWeight = clamp(Math.max(aridWeight * (1 - sandWeight), soilPatchT) * (1 - rockMix), 0, 1);
+  const texDetail =
+    luts.grass[lutIdx] * grassWeight +
+    luts.sand[lutIdx] * sandWeight +
+    luts.soil[lutIdx] * soilWeight +
+    luts.rock[lutIdx] * rockMix;
+
+  return [
+    clamp(r * totalShade + texDetail * 0.75 + grain + (microPatch - 0.5) * 8, 0, 255),
+    clamp(g * totalShade + texDetail * 0.72 + grain * 0.9 + (microPatch - 0.5) * 7, 0, 255),
+    clamp(b * totalShade + texDetail * 0.60 + grain * 0.75 + (microPatch - 0.5) * 6, 0, 255),
+  ];
+}
+
+// Marching-squares zero-contour extraction over 1m-spaced [0..TILE_SIZE_M] elevation cells
+function extractShoreSegments(elevGrid: Float32Array): ShoreSegment[] {
+  const segments: ShoreSegment[] = [];
+  const level = WORLD_CONFIG.SEA_LEVEL;
+
+  const interp = (v1: number, v2: number): number => {
+    const dv = v2 - v1;
+    if (Math.abs(dv) < 1e-5) return 0.5;
+    return clamp((level - v1) / dv, 0.02, 0.98);
   };
+
+  for (let cy = 0; cy < TILE_SIZE_M; cy++) {
+    const gy = cy + ELEV_GRID_PAD;
+    const row0 = gy * ELEV_GRID_DIM;
+    const row1 = (gy + 1) * ELEV_GRID_DIM;
+    for (let cx = 0; cx < TILE_SIZE_M; cx++) {
+      const gx = cx + ELEV_GRID_PAD;
+      const v00 = elevGrid[row0 + gx];
+      const v10 = elevGrid[row0 + gx + 1];
+      const v11 = elevGrid[row1 + gx + 1];
+      const v01 = elevGrid[row1 + gx];
+
+      const b0 = v00 > level ? 1 : 0; // TL
+      const b1 = v10 > level ? 2 : 0; // TR
+      const b2 = v11 > level ? 4 : 0; // BR
+      const b3 = v01 > level ? 8 : 0; // BL
+      const mask = b0 | b1 | b2 | b3;
+      if (mask === 0 || mask === 15) continue;
+
+      // Edge crossings: 0=top, 1=right, 2=bottom, 3=left
+      const pt = (edge: number): [number, number] => {
+        switch (edge) {
+          case 0:
+            return [cx + interp(v00, v10), cy];
+          case 1:
+            return [cx + 1, cy + interp(v10, v11)];
+          case 2:
+            return [cx + interp(v01, v11), cy + 1];
+          default:
+            return [cx, cy + interp(v00, v01)];
+        }
+      };
+
+      const pushPair = (eA: number, eB: number) => {
+        const [x1, y1] = pt(eA);
+        const [x2, y2] = pt(eB);
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const len = Math.hypot(dx, dy);
+        if (len < 0.05) return;
+        // Gradient of elevation at cell center points toward land; negate for seaward normal
+        const gradX = (v10 + v11 - v00 - v01) * 0.5;
+        const gradY = (v01 + v11 - v00 - v10) * 0.5;
+        let nx = -dy / len;
+        let ny = dx / len;
+        if (nx * gradX + ny * gradY > 0) {
+          nx = -nx;
+          ny = -ny;
+        }
+        segments.push({ x1, y1, x2, y2, nx, ny });
+      };
+
+      switch (mask) {
+        case 1:
+        case 14:
+          pushPair(3, 0);
+          break;
+        case 2:
+        case 13:
+          pushPair(0, 1);
+          break;
+        case 3:
+        case 12:
+          pushPair(3, 1);
+          break;
+        case 4:
+        case 11:
+          pushPair(1, 2);
+          break;
+        case 5: {
+          const avg = (v00 + v10 + v11 + v01) * 0.25;
+          if (avg > level) {
+            pushPair(3, 2);
+            pushPair(0, 1);
+          } else {
+            pushPair(3, 0);
+            pushPair(1, 2);
+          }
+          break;
+        }
+        case 6:
+        case 9:
+          pushPair(0, 2);
+          break;
+        case 7:
+        case 8:
+          pushPair(3, 2);
+          break;
+        case 10: {
+          const avg = (v00 + v10 + v11 + v01) * 0.25;
+          if (avg > level) {
+            pushPair(3, 0);
+            pushPair(1, 2);
+          } else {
+            pushPair(3, 2);
+            pushPair(0, 1);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return segments;
 }
 
 function paintTileCanvas(
   canvas: HTMLCanvasElement,
   tx: number,
   ty: number,
-  resolutionPx: number
-): void {
+  resolutionPx: number,
+  extractContours: boolean
+): { hasWater: boolean; shoreSegments: ShoreSegment[] } {
   canvas.width = resolutionPx;
   canvas.height = resolutionPx;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return { hasWater: false, shoreSegments: [] };
+
+  const baseWx = tx * TILE_SIZE_M;
+  const baseWy = ty * TILE_SIZE_M;
+
+  // 1. Pre-sample 1m-spaced elevation grid with 1m overlap border (shared boundaries => 0 seams)
+  const elevGrid = new Float32Array(ELEV_GRID_DIM * ELEV_GRID_DIM);
+  let minElev = Infinity;
+  for (let gy = 0; gy < ELEV_GRID_DIM; gy++) {
+    const wy = baseWy + (gy - ELEV_GRID_PAD);
+    for (let gx = 0; gx < ELEV_GRID_DIM; gx++) {
+      const wx = baseWx + (gx - ELEV_GRID_PAD);
+      const e = worldMapProvider.getElevationMeters(wx, wy);
+      elevGrid[gy * ELEV_GRID_DIM + gx] = e;
+      if (e < minElev) minElev = e;
+    }
+  }
+
+  // 2. Pre-sample inland-water field on 2m grid for silky river/lake shoreline AA
+  const inlandGrid = new Float32Array(INLAND_GRID_DIM * INLAND_GRID_DIM);
+  let hasInlandWater = false;
+  for (let iy = 0; iy < INLAND_GRID_DIM; iy++) {
+    const wy = baseWy + iy * INLAND_GRID_STEP;
+    for (let ix = 0; ix < INLAND_GRID_DIM; ix++) {
+      const wx = baseWx + ix * INLAND_GRID_STEP;
+      const isInland = worldMapProvider.isInlandWaterAt(wx, wy) ? 1 : 0;
+      inlandGrid[iy * INLAND_GRID_DIM + ix] = isInland;
+      if (isInland > 0) hasInlandWater = true;
+    }
+  }
+
+  const climateGrid = sampleTileClimateGrid(baseWx, baseWy);
+  const luts = getSurfaceLuts();
 
   const imgData = ctx.createImageData(resolutionPx, resolutionPx);
   const data = imgData.data;
-  const baseWx = tx * TILE_SIZE_M;
-  const baseWy = ty * TILE_SIZE_M;
   const stepM = TILE_SIZE_M / resolutionPx;
-
-  const climateGrid = sampleTileClimateGrid(baseWx, baseWy);
-  const surfaceCounts: Record<TileDominantSurface, number> = {
-    WATER: 0,
-    GRASS: 0,
-    SOIL: 0,
-    SAND: 0,
-    ROCK: 0,
-    MUD: 0,
-  };
+  const hasWater = minElev <= 0.4 || hasInlandWater;
 
   for (let py = 0; py < resolutionPx; py++) {
-    const v = (py + 0.5) / resolutionPx;
-    const wy = baseWy + (py + 0.5) * stepM;
+    const my = (py + 0.5) * stepM;
+    const v = my / TILE_SIZE_M;
+    const wy = baseWy + my;
+    const lutY = (((Math.floor(wy * 3) % LUT_SIZE) + LUT_SIZE) % LUT_SIZE) << 7;
+
     for (let px = 0; px < resolutionPx; px++) {
-      const u = (px + 0.5) / resolutionPx;
-      const wx = baseWx + (px + 0.5) * stepM;
-      const moisture = bilerpGrid(climateGrid.moisture, climateGrid.dim, u, v);
-      const coastFactor = bilerpGrid(climateGrid.coastFactor, climateGrid.dim, u, v);
+      const mx = (px + 0.5) * stepM;
+      const u = mx / TILE_SIZE_M;
+      const wx = baseWx + mx;
+      const lutX = ((Math.floor(wx * 3) % LUT_SIZE) + LUT_SIZE) % LUT_SIZE;
+      const lutIdx = lutY | lutX;
 
-      const { rgb, surface } = sampleTerrainPixelColor(wx, wy, moisture, coastFactor);
-      surfaceCounts[surface]++;
+      const baseElev = sampleElevGrid(elevGrid, mx, my);
+      const inlandVal = hasInlandWater ? bilerpGrid(inlandGrid, INLAND_GRID_DIM, u, v) : 0;
 
-      const idx = (py * resolutionPx + px) * 4;
-      data[idx] = rgb[0];
-      data[idx + 1] = rgb[1];
-      data[idx + 2] = rgb[2];
-      data[idx + 3] = 255;
+      // Subtle continuous sub-meter coastline organic curve (prevents 1m grid facets when zoomed in)
+      const nearShore = Math.abs(baseElev) < 3.2;
+      const elev = nearShore
+        ? baseElev +
+          (smoothPatchNoise(wx * 0.42, wy * 0.42, 313) - 0.5) * 0.44 +
+          (smoothPatchNoise(wx * 1.15, wy * 1.15, 619) - 0.5) * 0.2
+        : baseElev;
+
+      // Smooth sub-meter shoreline anti-aliasing (~0.96m feather across sea level)
+      const seaBlend = smoothstep(-0.48, 0.48, elev);
+      const inlandBlend = hasInlandWater ? smoothstep(0.32, 0.68, inlandVal) : 0;
+
+      let r = 0;
+      let g = 0;
+      let b = 0;
+
+      if (seaBlend <= 0.002 && inlandBlend <= 0.002) {
+        [r, g, b] = sampleOceanColor(wx, wy, elev, luts.caustic[lutIdx]);
+      } else if (seaBlend >= 0.998 && inlandBlend <= 0.002) {
+        const moisture = bilerpGrid(climateGrid.moisture, climateGrid.dim, u, v);
+        const coastFactor = bilerpGrid(climateGrid.coastFactor, climateGrid.dim, u, v);
+        const dzdx = (sampleElevGrid(elevGrid, mx + 1, my) - sampleElevGrid(elevGrid, mx - 1, my)) * 0.5;
+        const dzdy = (sampleElevGrid(elevGrid, mx, my + 1) - sampleElevGrid(elevGrid, mx, my - 1)) * 0.5;
+        [r, g, b] = sampleLandColor(wx, wy, elev, dzdx, dzdy, moisture, coastFactor, lutIdx, luts);
+      } else {
+        // Coastal or riverbank blend zone: evaluate both and blend smoothly!
+        const [wr, wg, wb] = sampleOceanColor(wx, wy, Math.min(elev, 0.15), luts.caustic[lutIdx]);
+        const moisture = bilerpGrid(climateGrid.moisture, climateGrid.dim, u, v);
+        const coastFactor = bilerpGrid(climateGrid.coastFactor, climateGrid.dim, u, v);
+        const dzdx = (sampleElevGrid(elevGrid, mx + 1, my) - sampleElevGrid(elevGrid, mx - 1, my)) * 0.5;
+        const dzdy = (sampleElevGrid(elevGrid, mx, my + 1) - sampleElevGrid(elevGrid, mx, my - 1)) * 0.5;
+        const [lr, lg, lb] = sampleLandColor(
+          wx,
+          wy,
+          Math.max(elev, 0.08),
+          dzdx,
+          dzdy,
+          moisture,
+          coastFactor,
+          lutIdx,
+          luts
+        );
+        [r, g, b] = lerpColor(wr, wg, wb, lr, lg, lb, seaBlend);
+      }
+
+      if (inlandBlend > 0.002) {
+        const [ir, ig, ib] = sampleInlandWaterColor(wx, wy, luts.caustic[lutIdx]);
+        [r, g, b] = lerpColor(r, g, b, ir, ig, ib, inlandBlend);
+      }
+
+      const pIdx = (py * resolutionPx + px) * 4;
+      data[pIdx] = r;
+      data[pIdx + 1] = g;
+      data[pIdx + 2] = b;
+      data[pIdx + 3] = 255;
     }
   }
+
   ctx.putImageData(imgData, 0, 0);
 
-  // Full-resolution procedural CanvasPattern overlay for tactile 2D texture (grass tufts, pebbles, sand ripples, rock cracks)
-  if (resolutionPx >= TILE_PX) {
-    const patterns = getProceduralPatterns(ctx);
-    const totalPx = resolutionPx * resolutionPx;
-    const landPx = totalPx - surfaceCounts.WATER;
-    if (landPx > totalPx * 0.08) {
-      let bestSurf: TileDominantSurface = 'GRASS';
-      let bestCount = -1;
-      const candidateSurfaces: TileDominantSurface[] = ['GRASS', 'SOIL', 'SAND', 'ROCK', 'MUD'];
-      for (const s of candidateSurfaces) {
-        if (surfaceCounts[s] > bestCount) {
-          bestCount = surfaceCounts[s];
-          bestSurf = s;
-        }
-      }
-
-      const pat =
-        bestSurf === 'GRASS'
-          ? patterns.grass
-          : bestSurf === 'SAND'
-          ? patterns.sand
-          : bestSurf === 'ROCK'
-          ? patterns.rock
-          : patterns.soil;
-
-      if (pat) {
-        ctx.save();
-        ctx.globalAlpha = bestSurf === 'MUD' ? 0.28 : 0.45;
-        ctx.fillStyle = pat;
-        ctx.fillRect(0, 0, resolutionPx, resolutionPx);
-        ctx.restore();
-      }
-    }
-  }
+  const shoreSegments = extractContours && minElev <= 1.2 ? extractShoreSegments(elevGrid) : [];
+  return { hasWater, shoreSegments };
 }
 
 function evictOldTiles(): void {
@@ -485,9 +716,8 @@ export function clearTerrainCache(): void {
 }
 
 /**
- * Renders the 3D-shaded textured terrain tiles intersecting the camera viewport
- * using floating-origin camera-relative coordinates so Canvas2D never loses float precision
- * at 40,000,000-meter global coordinates.
+ * Renders the 3D-shaded anti-aliased terrain tiles intersecting the camera viewport
+ * plus animated shoreline surf ribbons & layered ocean swells/sparkles.
  */
 export function renderTerrainLayer(
   ctx: CanvasRenderingContext2D,
@@ -518,6 +748,7 @@ export function renderTerrainLayer(
   );
 
   const tilesXTotal = Math.round(WORLD_CONFIG.WORLD_WIDTH_METERS / TILE_SIZE_M);
+  const visibleShoreTiles: Array<{ drawX: number; drawY: number; segments: ShoreSegment[] }> = [];
 
   const prevSmooth = ctx.imageSmoothingEnabled;
   ctx.imageSmoothingEnabled = true;
@@ -531,7 +762,7 @@ export function renderTerrainLayer(
       if (!entry) {
         const canvas = document.createElement('canvas');
         const full = bakesThisFrame < maxBakesPerFrame;
-        paintTileCanvas(canvas, wrappedTx, ty, full ? TILE_PX : 24);
+        const baked = paintTileCanvas(canvas, wrappedTx, ty, full ? TILE_PX : LOW_LOD_PX, full);
         if (full) bakesThisFrame++;
         entry = {
           key,
@@ -540,11 +771,15 @@ export function renderTerrainLayer(
           canvas,
           lastUsedFrame: currentFrameId,
           isFullQuality: full,
+          hasWater: baked.hasWater,
+          shoreSegments: baked.shoreSegments,
         };
         tileCache.set(key, entry);
       } else if (!entry.isFullQuality && bakesThisFrame < maxBakesPerFrame) {
-        paintTileCanvas(entry.canvas, wrappedTx, ty, TILE_PX);
+        const baked = paintTileCanvas(entry.canvas, wrappedTx, ty, TILE_PX, true);
         entry.isFullQuality = true;
+        entry.hasWater = baked.hasWater;
+        entry.shoreSegments = baked.shoreSegments;
         bakesThisFrame++;
       }
 
@@ -552,38 +787,141 @@ export function renderTerrainLayer(
 
       const drawX = tx * TILE_SIZE_M - cameraX;
       const drawY = ty * TILE_SIZE_M - cameraY;
-      ctx.drawImage(entry.canvas, drawX, drawY, TILE_SIZE_M + 0.35, TILE_SIZE_M + 0.35);
+      ctx.drawImage(entry.canvas, drawX, drawY, TILE_SIZE_M + 0.12, TILE_SIZE_M + 0.12);
+
+      if (showWaves && entry.shoreSegments.length > 0) {
+        visibleShoreTiles.push({ drawX, drawY, segments: entry.shoreSegments });
+      }
     }
   }
 
   ctx.imageSmoothingEnabled = prevSmooth;
   evictOldTiles();
 
-  // Animated water wave glints strictly over ocean & inland water tiles
-  if (showWaves) {
-    const waveStep = 14;
-    const startX = Math.floor((viewLeft - waveStep) / waveStep) * waveStep;
-    const endX = viewRight + waveStep;
-    const startY = Math.floor((viewTop - waveStep) / waveStep) * waveStep;
-    const endY = viewBottom + waveStep;
+  if (!showWaves) return;
 
-    ctx.strokeStyle = 'rgba(186, 230, 253, 0.16)';
-    ctx.lineWidth = 0.16;
+  // 1. Animated shoreline surf & foam ribbons along marching-squares coastal contours
+  if (visibleShoreTiles.length > 0) {
+    const washPulse = Math.sin(timeSec * 1.35) * 0.5 + 0.5;
+    const foamOffset = 0.25 + washPulse * 1.15;
+    const outerOffset = 0.8 + Math.sin(timeSec * 1.35 - 0.9) * 0.75;
+
+    ctx.save();
     ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    // Soft turquoise-aqua outer swash glow
+    ctx.strokeStyle = `rgba(178, 245, 250, ${(0.14 + (1 - washPulse) * 0.1).toFixed(3)})`;
+    ctx.lineWidth = 1.65;
     ctx.beginPath();
-    for (let gx = startX; gx <= endX; gx += waveStep) {
-      for (let gy = startY; gy <= endY; gy += waveStep) {
-        const wx = wrapWorldX(gx);
-        if (!worldMapProvider.isWaterAt(wx, gy) && !worldMapProvider.isInlandWaterAt(wx, gy)) {
-          continue;
-        }
-        const offset = Math.sin((gx + gy) * 0.12 + timeSec * 1.4) * 1.1;
-        const px = gx - cameraX + (Math.round(gy / waveStep) % 2 === 0 ? 2.4 : -2.4);
-        const py = gy - cameraY + offset;
-        ctx.moveTo(px - 1.6, py);
-        ctx.quadraticCurveTo(px, py - 0.55, px + 1.6, py);
+    for (const tile of visibleShoreTiles) {
+      for (const seg of tile.segments) {
+        const ox = seg.nx * outerOffset;
+        const oy = seg.ny * outerOffset;
+        ctx.moveTo(tile.drawX + seg.x1 + ox, tile.drawY + seg.y1 + oy);
+        ctx.lineTo(tile.drawX + seg.x2 + ox, tile.drawY + seg.y2 + oy);
       }
     }
     ctx.stroke();
+
+    // Crisp animated whitecap foam ribbon lapping gently onto the beach
+    ctx.strokeStyle = `rgba(240, 253, 255, ${(0.28 + washPulse * 0.24).toFixed(3)})`;
+    ctx.lineWidth = 0.42;
+    ctx.beginPath();
+    for (const tile of visibleShoreTiles) {
+      for (const seg of tile.segments) {
+        const ox = seg.nx * foamOffset;
+        const oy = seg.ny * foamOffset;
+        ctx.moveTo(tile.drawX + seg.x1 + ox, tile.drawY + seg.y1 + oy);
+        ctx.lineTo(tile.drawX + seg.x2 + ox, tile.drawY + seg.y2 + oy);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
   }
+
+  // 2. Layered open-ocean swells, drifting wavelets & sunlit surface sparkles strictly over water
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  // Broad diagonal swell bands
+  const swellStep = 18;
+  const swellStartX = Math.floor((viewLeft - swellStep) / swellStep) * swellStep;
+  const swellEndX = viewRight + swellStep;
+  const swellStartY = Math.floor((viewTop - swellStep) / swellStep) * swellStep;
+  const swellEndY = viewBottom + swellStep;
+
+  ctx.strokeStyle = 'rgba(135, 224, 246, 0.09)';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  for (let gx = swellStartX; gx <= swellEndX; gx += swellStep) {
+    for (let gy = swellStartY; gy <= swellEndY; gy += swellStep) {
+      const wx = wrapWorldX(gx);
+      if (worldMapProvider.getElevationMeters(wx, gy) > -1.4 && !worldMapProvider.isInlandWaterAt(wx, gy)) {
+        continue;
+      }
+      const jitterX = (hash2i(Math.round(gx), Math.round(gy), 811) - 0.5) * 6.5;
+      const jitterY = (hash2i(Math.round(gx), Math.round(gy), 823) - 0.5) * 6.5;
+      const drift = Math.sin(timeSec * 0.85 + gx * 0.05 + gy * 0.04) * 1.4;
+      const cx = gx + jitterX + drift - cameraX;
+      const cy = gy + jitterY + drift * 0.45 - cameraY;
+      ctx.moveTo(cx - 4.2, cy + 1.1);
+      ctx.quadraticCurveTo(cx, cy - 0.9, cx + 4.2, cy - 0.3);
+    }
+  }
+  ctx.stroke();
+
+  // Crisp sunlit wave crests & shimmering glints
+  const waveStep = 11;
+  const wStartX = Math.floor((viewLeft - waveStep) / waveStep) * waveStep;
+  const wEndX = viewRight + waveStep;
+  const wStartY = Math.floor((viewTop - waveStep) / waveStep) * waveStep;
+  const wEndY = viewBottom + waveStep;
+
+  ctx.strokeStyle = 'rgba(222, 249, 255, 0.24)';
+  ctx.lineWidth = 0.22;
+  ctx.beginPath();
+  for (let gx = wStartX; gx <= wEndX; gx += waveStep) {
+    for (let gy = wStartY; gy <= wEndY; gy += waveStep) {
+      const wx = wrapWorldX(gx);
+      const elev = worldMapProvider.getElevationMeters(wx, gy);
+      const isInland = elev > -1.2 && worldMapProvider.isInlandWaterAt(wx, gy);
+      if (elev > -1.2 && !isInland) continue;
+
+      const phase = hash2i(Math.round(gx), Math.round(gy), 907) * Math.PI * 2;
+      const shimmer = Math.sin(timeSec * 1.65 + phase);
+      if (shimmer < -0.15) continue;
+
+      const offset = Math.sin((gx + gy) * 0.11 + timeSec * 1.45) * 0.95;
+      const jx = (hash2i(Math.round(gx), Math.round(gy), 919) - 0.5) * 4.2;
+      const jy = (hash2i(Math.round(gx), Math.round(gy), 929) - 0.5) * 4.2;
+      const px = gx + jx - cameraX;
+      const py = gy + jy + offset - cameraY;
+      const halfLen = 1.2 + shimmer * 0.85;
+      ctx.moveTo(px - halfLen, py + 0.22);
+      ctx.quadraticCurveTo(px, py - 0.45, px + halfLen, py + 0.12);
+    }
+  }
+  ctx.stroke();
+
+  // Tiny sunlit water glints
+  ctx.fillStyle = 'rgba(244, 254, 255, 0.28)';
+  ctx.beginPath();
+  for (let gx = wStartX; gx <= wEndX; gx += waveStep * 2) {
+    for (let gy = wStartY; gy <= wEndY; gy += waveStep * 2) {
+      const wx = wrapWorldX(gx);
+      if (worldMapProvider.getElevationMeters(wx, gy) > -1.5) continue;
+      const glintPhase = hash2i(Math.round(gx), Math.round(gy), 947) * 6.28;
+      const pulse = Math.sin(timeSec * 2.4 + glintPhase);
+      if (pulse < 0.72) continue;
+      const sx = gx + (hash2i(Math.round(gx), Math.round(gy), 953) - 0.5) * 9 - cameraX;
+      const sy = gy + (hash2i(Math.round(gx), Math.round(gy), 967) - 0.5) * 9 - cameraY;
+      const r = 0.22 + (pulse - 0.72) * 0.65;
+      ctx.moveTo(sx + r, sy);
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    }
+  }
+  ctx.fill();
+
+  ctx.restore();
 }

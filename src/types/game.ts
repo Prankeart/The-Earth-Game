@@ -107,6 +107,8 @@ export interface CoastalHarbor {
   factionId: FactionId;
   regionId: string;
   isWorldPort?: boolean;
+  isHighlandOutpost?: boolean;
+  elevationMeters?: number;
 }
 
 export interface PalmTree {
@@ -507,6 +509,7 @@ export interface TraderDock {
   x: number;
   y: number;
   angle: number;
+  isHighlandOutpost?: boolean;
 }
 
 export interface Island {

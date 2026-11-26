@@ -2100,14 +2100,26 @@ function drawTraderDock(
   dockY: number,
   angle: number,
   nearDock: boolean,
-  timeSec: number
+  timeSec: number,
+  isHighlandOutpost = false
 ) {
   ctx.save();
   ctx.translate(dockX, dockY);
   ctx.rotate(angle);
 
-  ctx.fillStyle = 'rgba(7, 36, 48, 0.25)';
-  ctx.fillRect(-6, -15, 62, 34);
+  ctx.fillStyle = isHighlandOutpost ? 'rgba(6, 12, 22, 0.38)' : 'rgba(7, 36, 48, 0.25)';
+  ctx.fillRect(-6, -15, 64, 34);
+
+  if (isHighlandOutpost) {
+    // Stone cliff anchor terrace on the mountain ridge side
+    ctx.fillStyle = '#475569';
+    ctx.strokeStyle = '#1E293B';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.roundRect(-24, -18, 22, 36, 3);
+    ctx.fill();
+    ctx.stroke();
+  }
 
   ctx.fillStyle = '#4A2C16';
   [
@@ -2123,7 +2135,7 @@ function drawTraderDock(
     ctx.fill();
   });
 
-  ctx.fillStyle = '#9C6635';
+  ctx.fillStyle = isHighlandOutpost ? '#A16207' : '#9C6635';
   ctx.strokeStyle = '#5C3818';
   ctx.lineWidth = 1.5;
   ctx.beginPath();
@@ -2140,7 +2152,19 @@ function drawTraderDock(
     ctx.stroke();
   }
 
-  ctx.fillStyle = '#D97706';
+  if (isHighlandOutpost) {
+    // Timber safety railings along cantilevered mountain overlook edges
+    ctx.strokeStyle = '#78350F';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(-4, -13.5);
+    ctx.lineTo(49, -13.5);
+    ctx.lineTo(49, 13.5);
+    ctx.lineTo(-4, 13.5);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = isHighlandOutpost ? '#B45309' : '#D97706';
   ctx.beginPath();
   ctx.roundRect(-24, -17, 20, 34, 4);
   ctx.fill();
@@ -2735,12 +2759,12 @@ export function renderGameFrame(
 ) {
   const { timeSec, camera, zoom, screenShake, islands, craters, player, boat, showWaves } = state;
   if (width <= 0 || height <= 0 || !Number.isFinite(camera.x) || !Number.isFinite(camera.y) || !Number.isFinite(zoom) || zoom <= 0) {
-    ctx.fillStyle = '#0B4F6C';
+    ctx.fillStyle = '#083862';
     ctx.fillRect(0, 0, Math.max(1, width), Math.max(1, height));
     return;
   }
 
-  ctx.fillStyle = '#0B4F6C';
+  ctx.fillStyle = '#083862';
   ctx.fillRect(0, 0, width, height);
 
   const shakeScale = clamp((state.screenShakeIntensity ?? 100) / 100, 0, 1);
@@ -2863,10 +2887,19 @@ export function renderGameFrame(
       const dx = relX(island.traderDock.x);
       const dy = relY(island.traderDock.y);
       if (inView(dx, dy, 12)) {
+        const lift = elevLift(island.traderDock.x, island.traderDock.y);
         ctx.save();
-        ctx.translate(dx, dy);
+        ctx.translate(dx, dy + lift);
         ctx.scale(U2M, U2M);
-        drawTraderDock(ctx, 0, 0, island.traderDock.angle, state.nearDock, timeSec);
+        drawTraderDock(
+          ctx,
+          0,
+          0,
+          island.traderDock.angle,
+          state.nearDock,
+          timeSec,
+          Boolean(island.traderDock.isHighlandOutpost)
+        );
         ctx.restore();
       }
     }

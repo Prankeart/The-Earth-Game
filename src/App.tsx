@@ -355,6 +355,12 @@ export default function App() {
     reloadProgress: 0,
     nearbyEnemyCount: 0,
     currentIslandName: 'Başlangıç Limanı' as string | null,
+    elevationMeters: Math.round(
+      worldMapProvider.getElevationMeters(
+        save.player.isSailing ? save.boat.x : save.player.x,
+        save.player.isSailing ? save.boat.y : save.player.y
+      )
+    ),
     digCooldownPct: 0,
     cannonCooldownPct: 0,
     attackCooldownPct: 0,
@@ -2240,9 +2246,47 @@ export default function App() {
       if (sim.activeCave) {
         sim.activeCave = null;
       }
-      const spot = worldMapProvider.findNearestCoastalSpot(harbor.x, harbor.y, 120);
-      const destX = sim.isSailing ? spot.boatX : spot.playerX;
-      const destY = sim.isSailing ? spot.boatY : spot.playerY;
+
+      let destX = harbor.x;
+      let destY = harbor.y;
+      let spot: ReturnType<typeof worldMapProvider.findNearestCoastalSpot>;
+
+      if (harbor.isHighlandOutpost) {
+        spot = worldMapProvider.findNearestCoastalSpot(harbor.x, harbor.y, 160);
+        const candidates: Array<{ x: number; y: number }> = [
+          {
+            x: wrapWorldX(harbor.x - Math.cos(harbor.dockAngle) * 2.6),
+            y: clampWorldY(harbor.y - Math.sin(harbor.dockAngle) * 2.6),
+          },
+          { x: harbor.x, y: harbor.y },
+        ];
+        for (const r of [4, 8, 16, 28, 45]) {
+          for (let k = 0; k < 8; k++) {
+            const a = (k / 8) * Math.PI * 2;
+            candidates.push({
+              x: wrapWorldX(harbor.x + Math.cos(a) * r),
+              y: clampWorldY(harbor.y + Math.sin(a) * r),
+            });
+          }
+        }
+        const safePt = candidates.find(
+          (c) =>
+            !worldMapProvider.isWaterAt(c.x, c.y) &&
+            !worldMapProvider.isInlandWaterAt(c.x, c.y) &&
+            worldMapProvider.isWalkableAt(c.x, c.y)
+        );
+        if (safePt) {
+          destX = safePt.x;
+          destY = safePt.y;
+        }
+        sim.isSailing = false;
+        sim.playerAngle = harbor.dockAngle;
+      } else {
+        spot = worldMapProvider.findNearestCoastalSpot(harbor.x, harbor.y, 120);
+        destX = sim.isSailing ? spot.boatX : spot.playerX;
+        destY = sim.isSailing ? spot.boatY : spot.playerY;
+        sim.playerAngle = sim.isSailing ? spot.boatAngle : spot.coastAngle;
+      }
 
       sim.boatX = spot.boatX;
       sim.boatY = spot.boatY;
@@ -2252,7 +2296,6 @@ export default function App() {
       sim.boatSpeedRatio = 0;
       sim.playerX = destX;
       sim.playerY = destY;
-      sim.playerAngle = sim.isSailing ? spot.boatAngle : spot.coastAngle;
       sim.cameraX = destX;
       sim.cameraY = destY;
       sim.enemies = [];
@@ -2261,17 +2304,19 @@ export default function App() {
       sim.fishing.active = false;
       sim.fishing.bite = false;
 
+      const allyBaseX = harbor.isHighlandOutpost ? destX : spot.playerX;
+      const allyBaseY = harbor.isHighlandOutpost ? destY : spot.playerY;
       sim.allySoldiers.forEach((sol, idx) => {
         const a = (idx / Math.max(1, sim.allySoldiers.length)) * Math.PI * 2;
         const r = 1.6 + (idx % 3) * 0.9;
-        const candX = wrapWorldX(spot.playerX + Math.cos(a) * r);
-        const candY = clampWorldY(spot.playerY + Math.sin(a) * r);
+        const candX = wrapWorldX(allyBaseX + Math.cos(a) * r);
+        const candY = clampWorldY(allyBaseY + Math.sin(a) * r);
         const ok =
           !worldMapProvider.isWaterAt(candX, candY) &&
           !worldMapProvider.isInlandWaterAt(candX, candY) &&
           worldMapProvider.isWalkableAt(candX, candY);
-        sol.x = ok ? candX : spot.playerX;
-        sol.y = ok ? candY : spot.playerY;
+        sol.x = ok ? candX : allyBaseX;
+        sol.y = ok ? candY : allyBaseY;
         sol.roamTarget = undefined;
         sol.roamWaitUntil = 0;
       });
@@ -2284,8 +2329,14 @@ export default function App() {
         sh.patrolTarget = undefined;
       });
 
+      const destElev = Math.round(worldMapProvider.getElevationMeters(destX, destY));
       soundEngine.playBoatBoard(true);
-      addFloatingText(destX, destY - 28 * U2M, harbor.name, '#7DD3FC');
+      addFloatingText(
+        destX,
+        destY - 28 * U2M,
+        harbor.isHighlandOutpost ? `${harbor.name} · ${destElev} m` : harbor.name,
+        harbor.isHighlandOutpost ? '#6EE7B7' : '#7DD3FC'
+      );
       commitSave((prev) => {
         const nextDiscovered = prev.discoveredIslandIds.includes(harbor.regionId)
           ? prev.discoveredIslandIds
@@ -5198,12 +5249,20 @@ export default function App() {
           let nextX = wrapWorldX(sim.playerX + ix * footSpeed * dt);
           let nextY = clampWorldY(sim.playerY + iy * footSpeed * dt);
 
-          // Ocean & impassable steep dark-brown mountains block movement with smooth axis-sliding
+          // Ocean & impassable steep mountains block movement with smooth axis-sliding + downhill escape
           if (!worldMapProvider.isWalkableAt(nextX, nextY)) {
             if (worldMapProvider.isWalkableAt(nextX, sim.playerY)) {
               nextY = sim.playerY;
             } else if (worldMapProvider.isWalkableAt(sim.playerX, nextY)) {
               nextX = sim.playerX;
+            } else if (!worldMapProvider.isWalkableAt(sim.playerX, sim.playerY)) {
+              // If ever standing on impassable high ground/slope, allow moving downhill toward walkable land
+              const curElev = worldMapProvider.getElevationMeters(sim.playerX, sim.playerY);
+              const nextElev = worldMapProvider.getElevationMeters(nextX, nextY);
+              if (worldMapProvider.isWaterAt(nextX, nextY) || nextElev > curElev + 0.5) {
+                nextX = sim.playerX;
+                nextY = sim.playerY;
+              }
             } else {
               nextX = sim.playerX;
               nextY = sim.playerY;
@@ -8666,6 +8725,9 @@ export default function App() {
             : isEn
             ? 'Open Sea'
             : 'Açık Deniz',
+          elevationMeters: sim.activeCave
+            ? 0
+            : Math.round(worldMapProvider.getElevationMeters(activeCenterX, activeCenterY)),
           digCooldownPct: Math.round(clamp(1 - (now - sim.lastDigTime) / digCd, 0, 1) * 100) / 100,
           cannonCooldownPct:
             Math.round(clamp(1 - (now - sim.lastCannonTime) / cannonCd, 0, 1) * 100) / 100,
@@ -8708,6 +8770,7 @@ export default function App() {
           nextHud.reloadProgress !== prevHud.reloadProgress ||
           nextHud.nearbyEnemyCount !== prevHud.nearbyEnemyCount ||
           nextHud.currentIslandName !== prevHud.currentIslandName ||
+          nextHud.elevationMeters !== prevHud.elevationMeters ||
           nextHud.digCooldownPct !== prevHud.digCooldownPct ||
           nextHud.cannonCooldownPct !== prevHud.cannonCooldownPct ||
           nextHud.attackCooldownPct !== prevHud.attackCooldownPct ||
@@ -9865,9 +9928,14 @@ export default function App() {
                       <div
                         className={`${
                           compactStack ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1.5 text-xs'
-                        } font-semibold text-slate-100 truncate max-w-full`}
+                        } font-semibold text-slate-100 flex items-center justify-between gap-2 max-w-full`}
                       >
-                        {hudState.currentIslandName}
+                        <span className="truncate">{hudState.currentIslandName}</span>
+                        {!hudState.isSailing && hudState.elevationMeters > 0 && (
+                          <span className="font-mono-num text-[11px] font-medium text-emerald-300/90 shrink-0">
+                            {hudState.elevationMeters} m
+                          </span>
+                        )}
                       </div>
                     )}
 

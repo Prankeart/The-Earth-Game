@@ -26,8 +26,8 @@ export const WORLD_CONFIG = {
 
   // Elevation & Sea Level (meters)
   SEA_LEVEL: 0,
-  SHORE_BAND_METERS: 18,
-  BEACH_MAX_ELEVATION: 20,
+  SHORE_BAND_METERS: 6.5,
+  BEACH_MAX_ELEVATION: 5.5,
   LOWLAND_MAX_ELEVATION: 290,
   PLATEAU_MAX_ELEVATION: 1100,
   HIGHLAND_MAX_ELEVATION: 2250,
@@ -45,17 +45,17 @@ export const WORLD_CONFIG = {
   HILLSHADE_LIGHT_Z: 0.42,
 
   // Tree placement & climate-belt parameters
-  TREE_MIN_ELEVATION: 3.0,
+  TREE_MIN_ELEVATION: 1.6,
   TREE_MAX_ELEVATION: 1850,
-  TREE_MAX_SLOPE: 0.36,
-  TREE_MIN_SPACING_METERS: 5.4,
-  TREE_CLUSTER_DENSITY: 0.72,
+  TREE_MAX_SLOPE: 0.38,
+  TREE_MIN_SPACING_METERS: 4.1,
+  TREE_CLUSTER_DENSITY: 0.86,
   TREE_CHUNK_SIZE_METERS: 128,
 
   // Terrain & gameplay chunking
-  TERRAIN_TILE_SIZE_METERS: 128,
-  TERRAIN_TILE_PX: 128, // 1 px/m baked relief tile texture
-  TERRAIN_MAX_CACHED_TILES: 160,
+  TERRAIN_TILE_SIZE_METERS: 64,
+  TERRAIN_TILE_PX: 192, // 3 px/m high-clarity anti-aliased relief & shoreline tile texture
+  TERRAIN_MAX_CACHED_TILES: 240,
   REGION_SIZE_METERS: 1000, // 1 km x 1 km gameplay regions (exact divisor of 40,000 km)
   WORLD_MAP_ASSET_PATH: './assets/aistudio/hazine_av__a0890c82.png',
 } as const;

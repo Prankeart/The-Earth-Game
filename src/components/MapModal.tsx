@@ -709,7 +709,11 @@ export const MapModal: React.FC<MapModalProps> = ({
     for (const harbor of harbors) {
       const hx = shortestWorldDeltaX(offset.x, harbor.x);
       if (Math.abs(hx) > halfW + 50 || Math.abs(harbor.y - offset.y) > halfH + 50) continue;
-      ctx.fillStyle = harbor.isWorldPort ? '#38BDF8' : '#F59E0B';
+      ctx.fillStyle = harbor.isHighlandOutpost
+        ? '#34D399'
+        : harbor.isWorldPort
+        ? '#38BDF8'
+        : '#F59E0B';
       ctx.strokeStyle = '#061017';
       ctx.lineWidth = 2 / zoom;
       ctx.beginPath();
@@ -722,7 +726,11 @@ export const MapModal: React.FC<MapModalProps> = ({
         ctx.textAlign = 'center';
         ctx.fillStyle = '#061017';
         ctx.fillText(harbor.name, hx + 1 / zoom, harbor.y - 10 / zoom + 1 / zoom);
-        ctx.fillStyle = harbor.isWorldPort ? '#BAE6FD' : '#FDE68A';
+        ctx.fillStyle = harbor.isHighlandOutpost
+          ? '#A7F3D0'
+          : harbor.isWorldPort
+          ? '#BAE6FD'
+          : '#FDE68A';
         ctx.fillText(harbor.name, hx, harbor.y - 10 / zoom);
       }
     }
@@ -877,11 +885,15 @@ export const MapModal: React.FC<MapModalProps> = ({
   const sortedHarbors = worldManager
     .getDiscoveredHarbors(discoveredIslandIds)
     .slice()
-    .sort(
-      (a, b) =>
+    .sort((a, b) => {
+      const aHigh = a.isHighlandOutpost ? 1 : 0;
+      const bHigh = b.isHighlandOutpost ? 1 : 0;
+      if (aHigh !== bHigh) return bHigh - aHigh;
+      return (
         worldDistance(activeCenter.x, activeCenter.y, a.x, a.y) -
         worldDistance(activeCenter.x, activeCenter.y, b.x, b.y)
-    );
+      );
+    });
 
   const filterOptions: ReadonlyArray<{ id: MapFilter; label: string }> = [
     { id: 'ALL', label: isEn ? 'All' : 'Tümü' },
@@ -992,7 +1004,11 @@ export const MapModal: React.FC<MapModalProps> = ({
                             <div className="flex items-center gap-1.5">
                               <span
                                 className={`w-2 h-2 rounded-full shrink-0 ${
-                                  harbor.isWorldPort ? 'bg-sky-400' : 'bg-amber-400'
+                                  harbor.isHighlandOutpost
+                                    ? 'bg-emerald-400'
+                                    : harbor.isWorldPort
+                                    ? 'bg-sky-400'
+                                    : 'bg-amber-400'
                                 }`}
                               />
                               <span className="text-xs font-semibold text-slate-100 truncate">
@@ -1000,7 +1016,18 @@ export const MapModal: React.FC<MapModalProps> = ({
                               </span>
                             </div>
                             <span className="text-[10px] font-mono-num text-slate-400 pl-3.5">
-                              {formatWorldDist(d)} · {harbor.isWorldPort ? (isEn ? 'World Port' : 'Dünya Limanı') : isEn ? 'Dock' : 'İskele'}
+                              {formatWorldDist(d)} ·{' '}
+                              {harbor.isHighlandOutpost
+                                ? isEn
+                                  ? `Mountain Pier (${harbor.elevationMeters ?? 1400} m)`
+                                  : `Dağ Zirvesi İskelesi (${harbor.elevationMeters ?? 1400} m)`
+                                : harbor.isWorldPort
+                                ? isEn
+                                  ? 'World Port'
+                                  : 'Dünya Limanı'
+                                : isEn
+                                ? 'Dock'
+                                : 'İskele'}
                             </span>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">

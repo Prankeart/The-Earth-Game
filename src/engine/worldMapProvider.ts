@@ -10,6 +10,7 @@ import {
   clampWorldY,
   shortestWorldDeltaX,
   WORLD_CONFIG,
+  worldDistance,
   worldToLatLon,
   wrapWorldX,
 } from './worldConfig';
@@ -155,9 +156,11 @@ interface MacroPortSpec {
   normX: number; // 0..1 across map width
   normY: number; // 0..1 across map height
   factionId: CoastalHarbor['factionId'];
+  isHighlandOutpost?: boolean;
 }
 
 const WORLD_PORT_SPECS: MacroPortSpec[] = [
+  { id: 'outpost_alpine_summit', name: 'Zirve Seyir İskelesi', normX: 0.728, normY: 0.342, factionId: 'NEUTRAL', isHighlandOutpost: true },
   { id: 'port_istanbul', name: 'Boğaziçi Limanı', normX: 0.562, normY: 0.294, factionId: 'IMPERIAL' },
   { id: 'port_mediterranean', name: 'Akdeniz Kraliyet Limanı', normX: 0.554, normY: 0.317, factionId: 'NEUTRAL' },
   { id: 'port_venice', name: 'Adriyatik İskelesi', normX: 0.518, normY: 0.269, factionId: 'IMPERIAL' },
@@ -608,6 +611,23 @@ class WorldMapProviderImpl {
     this.worldPorts = WORLD_PORT_SPECS.map((spec) => {
       const targetX = spec.normX * WORLD_CONFIG.WORLD_WIDTH_METERS;
       const targetY = spec.normY * WORLD_CONFIG.WORLD_HEIGHT_METERS;
+      if (spec.isHighlandOutpost) {
+        const summit = this.findHighlandSummitSpot(targetX, targetY);
+        const sx = Math.floor(wrapWorldX(summit.playerX) / WORLD_CONFIG.REGION_SIZE_METERS);
+        const sy = Math.floor(clampWorldY(summit.playerY) / WORLD_CONFIG.REGION_SIZE_METERS);
+        return {
+          id: spec.id,
+          name: spec.name,
+          x: summit.shoreX,
+          y: summit.shoreY,
+          dockAngle: summit.coastAngle,
+          factionId: spec.factionId,
+          regionId: `island_${sx}_${sy}`,
+          isWorldPort: true,
+          isHighlandOutpost: true,
+          elevationMeters: Math.round(this.getElevationMeters(summit.shoreX, summit.shoreY)),
+        };
+      }
       const resolved = this.findNearestCoastalSpot(targetX, targetY, 120);
       const sx = Math.floor(wrapWorldX(resolved.playerX) / WORLD_CONFIG.REGION_SIZE_METERS);
       const sy = Math.floor(clampWorldY(resolved.playerY) / WORLD_CONFIG.REGION_SIZE_METERS);
@@ -620,6 +640,7 @@ class WorldMapProviderImpl {
         factionId: spec.factionId,
         regionId: `island_${sx}_${sy}`,
         isWorldPort: true,
+        elevationMeters: Math.round(this.getElevationMeters(resolved.playerX, resolved.playerY)),
       };
     });
   }
@@ -838,9 +859,9 @@ class WorldMapProviderImpl {
     } else if (
       !isWater &&
       !isInlandWater &&
-      elevationMeters <= 15 &&
-      coastFactor >= 0.45 &&
-      mask.oceanDistCells <= 1.9
+      elevationMeters <= WORLD_CONFIG.BEACH_MAX_ELEVATION &&
+      coastFactor >= 0.62 &&
+      mask.oceanDistCells <= 1.25
     ) {
       zone = 'COASTAL';
     } else if (absLat >= 54 || elevationMeters >= 920) {
@@ -1196,6 +1217,123 @@ class WorldMapProviderImpl {
       boatAngle: Math.PI * 0.5,
       coastAngle: 0,
       regionName: 'Mercan Sahili',
+    };
+  }
+
+  /**
+   * Resolves a verified walkable mountain summit/ridge lookout pier spot (750m - 1660m)
+   * facing downhill over dramatic steep slopes so players can walk freely and test elevation.
+   */
+  public findHighlandSummitSpot(targetX: number, targetY: number): CoastalSpawnPoint {
+    const startX = wrapWorldX(targetX);
+    const startY = clampWorldY(targetY);
+    const cellScaleX = WORLD_CONFIG.WORLD_WIDTH_METERS / this.gridW;
+    const cellScaleY = WORLD_CONFIG.WORLD_HEIGHT_METERS / this.gridH;
+    const minGy = Math.floor(this.gridH * 0.14);
+    const maxGy = Math.floor(this.gridH * 0.84);
+
+    const candidates: Array<{ idx: number; score: number }> = [];
+    for (let gy = minGy; gy <= maxGy; gy++) {
+      const cy = (gy + 0.5) * cellScaleY;
+      for (let gx = 0; gx < this.gridW; gx++) {
+        const idx = gy * this.gridW + gx;
+        const kind = this.kindGrid[idx];
+        if (kind === CellKind.OCEAN || kind === CellKind.INLAND_WATER) continue;
+        const macroElev = this.elevationGrid[idx];
+        if (macroElev < 300) continue;
+        const cx = (gx + 0.5) * cellScaleX;
+        const dKm = worldDistance(startX, startY, cx, cy) * 0.001;
+        const targetElevDiff = Math.abs(macroElev - 1280);
+        const tooHighPenalty = macroElev > 1640 ? (macroElev - 1640) * 4.5 : 0;
+        // Minimize score: prefer walkable 1100-1500m mountain ridges close to target
+        candidates.push({ idx, score: dKm * 0.55 + targetElevDiff * 1.15 + tooHighPenalty });
+      }
+    }
+    candidates.sort((a, b) => a.score - b.score);
+
+    let bestX = startX;
+    let bestY = startY;
+    let bestScore = -Infinity;
+
+    const maxCheck = Math.min(60, candidates.length);
+    for (let c = 0; c < maxCheck; c++) {
+      const packed = candidates[c].idx;
+      const gy = Math.floor(packed / this.gridW);
+      const gx = packed - gy * this.gridW;
+      const cx = (gx + 0.5) * cellScaleX;
+      const cy = (gy + 0.5) * cellScaleY;
+
+      for (let oy = -4; oy <= 4; oy++) {
+        for (let ox = -4; ox <= 4; ox++) {
+          const sx = wrapWorldX(cx + ox * 110);
+          const sy = clampWorldY(cy + oy * 110);
+          if (this.isWaterAt(sx, sy) || this.isInlandWaterAt(sx, sy)) continue;
+          const elev = this.getElevationMeters(sx, sy);
+          if (elev < 700 || elev >= WORLD_CONFIG.MOUNTAIN_IMPASSABLE_ELEVATION - 90) continue;
+          if (!this.isWalkableAt(sx, sy)) continue;
+          const slope = this.getSlopeAt(sx, sy, 4);
+          if (slope > 0.34) continue;
+
+          // Verify generous walkable ridge around summit so player can walk freely
+          let innerOk = true;
+          let outerOkCount = 0;
+          for (let k = 0; k < 8; k++) {
+            const a = (k / 8) * Math.PI * 2;
+            const ix = wrapWorldX(sx + Math.cos(a) * 4.5);
+            const iy = clampWorldY(sy + Math.sin(a) * 4.5);
+            if (!this.isWalkableAt(ix, iy) || this.isInlandWaterAt(ix, iy)) {
+              innerOk = false;
+              break;
+            }
+            const mx = wrapWorldX(sx + Math.cos(a) * 10);
+            const my = clampWorldY(sy + Math.sin(a) * 10);
+            if (this.isWalkableAt(mx, my) && !this.isInlandWaterAt(mx, my)) outerOkCount++;
+            const ox2 = wrapWorldX(sx + Math.cos(a) * 16);
+            const oy2 = clampWorldY(sy + Math.sin(a) * 16);
+            if (this.isWalkableAt(ox2, oy2) && !this.isInlandWaterAt(ox2, oy2)) outerOkCount++;
+          }
+          if (!innerOk || outerOkCount < 12) continue;
+
+          const idealBonus = elev >= 1050 && elev <= 1600 ? 500 : 0;
+          const candScore = elev + idealBonus + outerOkCount * 22 - slope * 320 - c * 10;
+          if (candScore > bestScore) {
+            bestScore = candScore;
+            bestX = sx;
+            bestY = sy;
+          }
+        }
+      }
+      if (bestScore > 1850) break;
+    }
+
+    const grad = this.getTerrainGradientAt(bestX, bestY, 18);
+    const outAng =
+      Math.hypot(grad.gx, grad.gy) > 1e-4 ? Math.atan2(-grad.gy, -grad.gx) : 0;
+
+    let playerX = bestX;
+    let playerY = bestY;
+    for (const d of [2.6, 4.2, 1.5, 6.0]) {
+      const px = wrapWorldX(bestX - Math.cos(outAng) * d);
+      const py = clampWorldY(bestY - Math.sin(outAng) * d);
+      if (this.isWalkableAt(px, py) && !this.isInlandWaterAt(px, py)) {
+        playerX = px;
+        playerY = py;
+        break;
+      }
+    }
+
+    const coastFallback = this.findNearestCoastalSpot(bestX, bestY, 80);
+
+    return {
+      playerX,
+      playerY,
+      boatX: coastFallback.boatX,
+      boatY: coastFallback.boatY,
+      shoreX: bestX,
+      shoreY: bestY,
+      boatAngle: coastFallback.boatAngle,
+      coastAngle: outAng,
+      regionName: 'Zirve Seyir İskelesi',
     };
   }
 
