@@ -126,6 +126,7 @@ export interface RenderState {
   fortTurretIslandIds?: Set<string>;
   harvestedNodeIds?: Set<string>;
   interactionHint?: { x: number; y: number; label: string; color?: string } | null;
+  disembarkHint?: Vec2 | null;
   mapWaypoint?: { x: number; y: number; label: string } | null;
   maxTerrainBakesPerFrame?: number;
   hudSafeZones?: {
@@ -2800,7 +2801,8 @@ export function renderGameFrame(
     viewBottom,
     timeSec,
     showWaves,
-    state.maxTerrainBakesPerFrame ?? 3
+    state.maxTerrainBakesPerFrame ?? 3,
+    state.renderLod === 'ULTRA_SWARM'
   );
 
   for (const r of state.waterRipples) {
@@ -2931,6 +2933,34 @@ export function renderGameFrame(
     ctx.arc(0, 0, 13, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+  }
+
+  if (player.isSailing && state.disembarkHint) {
+    const hx = relX(state.disembarkHint.x);
+    const hy = relY(state.disembarkHint.y) + elevLift(state.disembarkHint.x, state.disembarkHint.y);
+    if (inView(hx, hy, 8)) {
+      const pulse = 0.5 + 0.5 * Math.sin(timeSec * 4.2);
+      const ringR = 11 + pulse * 3.5;
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.scale(U2M, U2M);
+      ctx.fillStyle = `rgba(16, 185, 129, ${(0.16 + pulse * 0.1).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = `rgba(110, 231, 183, ${(0.75 + pulse * 0.2).toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(0, 0, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = 'rgba(236, 253, 245, 0.92)';
+      ctx.beginPath();
+      ctx.arc(0, 0, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
   }
 
   for (const p of state.particles) {

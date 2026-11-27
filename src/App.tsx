@@ -378,6 +378,7 @@ export default function App() {
 
   const pendingGoldReserveRef = useRef<{ amount: number; at: number }>({ amount: 0, at: 0 });
   const onlinePurchaseLockUntilRef = useRef<number>(0);
+  const lastDisembarkFailAtRef = useRef<number>(0);
 
   useEffect(() => {
     saveRef.current = save;
@@ -1957,37 +1958,72 @@ export default function App() {
       maxCoastGapM: number
     ): { island: Island; landX: number; landY: number; coastAngle: number } | null => {
       const nearby = worldManagerRef.current.getVisibleIslands(boatX, boatY, 1);
-      const stepR = Math.max(2.5, maxCoastGapM / 5);
-      for (let r = 3; r <= maxCoastGapM; r += stepR) {
-        for (let d = 0; d < 16; d++) {
-          const ang = (d / 16) * Math.PI * 2;
-          const tx = wrapWorldX(boatX + Math.cos(ang) * r);
-          const ty = clampWorldY(boatY + Math.sin(ang) * r);
+      if (nearby.length === 0) return null;
+
+      const searchMaxM = Math.max(maxCoastGapM, 14);
+      const numDirections = 32;
+      const radii: number[] = [];
+      for (let r = 2; r <= searchMaxM; r += 1) {
+        radii.push(r);
+      }
+      if (radii.length === 0 || radii[radii.length - 1] < searchMaxM - 0.05) {
+        radii.push(searchMaxM);
+      }
+
+      for (const r of radii) {
+        let best: {
+          island: Island;
+          landX: number;
+          landY: number;
+          coastAngle: number;
+          distM: number;
+        } | null = null;
+
+        for (let d = 0; d < numDirections; d++) {
+          const ang = (d / numDirections) * Math.PI * 2;
+          const cosA = Math.cos(ang);
+          const sinA = Math.sin(ang);
+          const tx = wrapWorldX(boatX + cosA * r);
+          const ty = clampWorldY(boatY + sinA * r);
           if (
             !worldMapProvider.isWaterAt(tx, ty) &&
             !worldMapProvider.isInlandWaterAt(tx, ty) &&
-            worldMapProvider.isWalkableAt(tx, ty) &&
-            worldMapProvider.getElevationAt(tx, ty) >= 0.25
+            worldMapProvider.isWalkableAt(tx, ty)
           ) {
             const isl =
               nearby.find((cand) => isPointOnIsland(cand, tx, ty, 0)) ??
               nearby[0] ??
               null;
-            if (isl) {
-              const stepInX = wrapWorldX(boatX + Math.cos(ang) * (r + 2.5));
-              const stepInY = clampWorldY(boatY + Math.sin(ang) * (r + 2.5));
-              const safeStepIn =
-                !worldMapProvider.isWaterAt(stepInX, stepInY) &&
-                !worldMapProvider.isInlandWaterAt(stepInX, stepInY) &&
-                worldMapProvider.isWalkableAt(stepInX, stepInY);
-              return {
+            if (!isl) continue;
+
+            const stepInX = wrapWorldX(boatX + cosA * (r + 2));
+            const stepInY = clampWorldY(boatY + sinA * (r + 2));
+            const safeStepIn =
+              !worldMapProvider.isWaterAt(stepInX, stepInY) &&
+              !worldMapProvider.isInlandWaterAt(stepInX, stepInY) &&
+              worldMapProvider.isWalkableAt(stepInX, stepInY);
+            const landX = safeStepIn ? stepInX : tx;
+            const landY = safeStepIn ? stepInY : ty;
+            const distM = worldDistance(boatX, boatY, landX, landY);
+            if (!best || distM < best.distM) {
+              best = {
                 island: isl,
-                landX: safeStepIn ? stepInX : tx,
-                landY: safeStepIn ? stepInY : ty,
+                landX,
+                landY,
                 coastAngle: ang,
+                distM,
               };
             }
           }
+        }
+
+        if (best) {
+          return {
+            island: best.island,
+            landX: best.landX,
+            landY: best.landY,
+            coastAngle: best.coastAngle,
+          };
         }
       }
       return null;
@@ -3313,6 +3349,17 @@ export default function App() {
             boat: { x: sim.boatX, y: sim.boatY, angle: sim.boatAngle },
           };
         });
+      } else {
+        const now = performance.now();
+        if (now - lastDisembarkFailAtRef.current >= 1000) {
+          lastDisembarkFailAtRef.current = now;
+          const msg =
+            settingsRef.current.language === 'en'
+              ? 'Too far from shore, move closer'
+              : 'Kıyıya çok uzak, biraz yaklaş';
+          addFloatingText(sim.boatX, sim.boatY - 26 * U2M, msg, '#FCA5A5');
+          soundEngine.playRadarPing('NONE');
+        }
       }
     }
   }, [addFloatingText, commitSave, findBestDisembarkSpot, markTutorialStep]);
@@ -8082,8 +8129,12 @@ export default function App() {
         !sim.isSailing &&
         worldDistance(sim.playerX, sim.playerY, sim.boatX, sim.boatY) <=
           (150 + (activeShipSpec.hullRadius - 20)) * U2M;
-      const nearShore = sim.isSailing
-        ? findNearestShoreIsland(sim.boatX, sim.boatY, (130 + (activeShipSpec.hullRadius - 20)) * U2M)
+      const disembarkSpot = sim.isSailing
+        ? findBestDisembarkSpot(sim.boatX, sim.boatY, (130 + (activeShipSpec.hullRadius - 20)) * U2M)
+        : null;
+      const nearShore = disembarkSpot?.island ?? null;
+      sim.disembarkHint = disembarkSpot
+        ? { x: disembarkSpot.landX, y: disembarkSpot.landY }
         : null;
       const postStandingIsl = !sim.isSailing ? findStandingIsland(sim.playerX, sim.playerY) : null;
       const nearDock =
@@ -8359,6 +8410,7 @@ export default function App() {
               fortTurretIslandIds: new Set(currentSave.fortTurretIslandIds ?? []),
               harvestedNodeIds: sim.harvestedNodeIds,
               interactionHint,
+              disembarkHint: sim.disembarkHint,
               mapWaypoint: currentSave.mapPin ?? null,
               maxTerrainBakesPerFrame: budget.maxTerrainBakesPerFrame,
               hudSafeZones: hudLayoutRef.current?.compassSafeZones,
@@ -8573,7 +8625,7 @@ export default function App() {
     commitSave,
     ensureWarWithFaction,
     exitCave,
-    findNearestShoreIsland,
+    findBestDisembarkSpot,
     findStandingIsland,
     fireBroadside,
     recordEnemyDefeat,

@@ -469,20 +469,42 @@ export const ActionControls: React.FC<ActionControlsProps> = ({
               <kbd className="ui-keycap">{kBoat}</kbd>
             </button>
           ) : (
-            boatActionEnabled && (
+            (boatActionEnabled || isSailing) && (
               <button
                 type="button"
                 onClick={onToggleBoat}
-                title={
+                disabled={!boatActionEnabled}
+                aria-label={
                   isSailing
-                    ? isEn
-                      ? `Disembark (${kBoat})`
-                      : `Kıyıya İn (${kBoat})`
+                    ? boatActionEnabled
+                      ? isEn
+                        ? `Disembark (${kBoat})`
+                        : `Kıyıya İn (${kBoat})`
+                      : isEn
+                      ? `Disembark (${kBoat}) — Move closer to shore`
+                      : `Kıyıya İn (${kBoat}) — Kıyıya biraz daha yaklaş`
                     : isEn
                     ? `Board Ship (${kBoat})`
                     : `Tekneye Bin (${kBoat})`
                 }
-                className="h-9 px-2.5 hover:bg-emerald-500/15 text-emerald-300 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                title={
+                  isSailing
+                    ? boatActionEnabled
+                      ? isEn
+                        ? `Disembark (${kBoat})`
+                        : `Kıyıya İn (${kBoat})`
+                      : isEn
+                      ? `Disembark (${kBoat}) — Move closer to shore`
+                      : `Kıyıya İn (${kBoat}) — Kıyıya biraz daha yaklaş`
+                    : isEn
+                    ? `Board Ship (${kBoat})`
+                    : `Tekneye Bin (${kBoat})`
+                }
+                className={`h-9 px-2.5 text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                  boatActionEnabled
+                    ? 'hover:bg-emerald-500/15 text-emerald-300 cursor-pointer'
+                    : 'text-slate-500 cursor-not-allowed opacity-75'
+                }`}
               >
                 {isSailing ? <Anchor className="w-3.5 h-3.5" /> : <Ship className="w-3.5 h-3.5" />}
                 <span>
@@ -991,8 +1013,32 @@ export const ActionControls: React.FC<ActionControlsProps> = ({
             onPointerUp={makeDragHandlers('boatOrInteract').onPointerUp}
             onPointerCancel={makeDragHandlers('boatOrInteract').onPointerCancel}
             disabled={!isEditingLayout && !boatActionEnabled}
-            aria-label={isSailing ? 'Kıyıya İn (E)' : 'Tekneye Bin (E)'}
-            title={isSailing ? 'Kıyıya İn (E)' : 'Tekneye Bin (E)'}
+            aria-label={
+              isSailing
+                ? boatActionEnabled
+                  ? isEn
+                    ? 'Disembark (E)'
+                    : 'Kıyıya İn (E)'
+                  : isEn
+                  ? 'Disembark (E) — Move closer to shore'
+                  : 'Kıyıya İn (E) — Kıyıya biraz daha yaklaş'
+                : isEn
+                ? 'Board Ship (E)'
+                : 'Tekneye Bin (E)'
+            }
+            title={
+              isSailing
+                ? boatActionEnabled
+                  ? isEn
+                    ? 'Disembark (E)'
+                    : 'Kıyıya İn (E)'
+                  : isEn
+                  ? 'Disembark (E) — Move closer to shore'
+                  : 'Kıyıya İn (E) — Kıyıya biraz daha yaklaş'
+                : isEn
+                ? 'Board Ship (E)'
+                : 'Tekneye Bin (E)'
+            }
             style={{
               left: `${boatGeom.r.left}px`,
               top: `${boatGeom.r.top}px`,

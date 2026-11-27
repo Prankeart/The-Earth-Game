@@ -157,6 +157,7 @@ export interface GameState {
   pendingSync: PendingSyncState;
   grids: GameSpatialGrids;
   queryBufs: GameQueryBuffers;
+  disembarkHint: Vec2 | null;
 }
 
 export function buildInitialSoldiers(save: SaveData): AllySoldier[] {
@@ -303,6 +304,7 @@ export function createGameState(save: SaveData): GameState {
       enemyShip: [],
       allyShip: [],
     },
+    disembarkHint: null,
   };
 }
 
@@ -379,6 +381,7 @@ export function resetGameStateFromSave(
   state.fishing.active = false;
   state.activeCave = null;
   state.arenaChallenge = null;
+  state.disembarkHint = null;
 
   if (resetWorldEntities) {
     state.reloadState = null;

@@ -7,6 +7,35 @@ const TILE_PX = WORLD_CONFIG.TERRAIN_TILE_PX; // 192 px (3 px/m)
 const LOW_LOD_PX = 64; // 1 px/m smooth placeholder while streaming
 const MAX_CACHED_TILES = WORLD_CONFIG.TERRAIN_MAX_CACHED_TILES;
 const MAX_BAKES_PER_FRAME = 4;
+const TERRAIN_CACHE_VERSION = 2;
+
+const SEA_LEVEL = WORLD_CONFIG.SEA_LEVEL;
+const SURF_ZONE_DEPTH_M = SEA_LEVEL - 1.8;
+const SHALLOW_WATER_DEPTH_M = SEA_LEVEL - 6.0;
+const SHELF_WATER_DEPTH_M = SEA_LEVEL - 36.0;
+const ABYSS_WATER_DEPTH_M = SEA_LEVEL - 145.0;
+
+// Shallow surf/lagoon turquoise vs warm dry beach & darker wet sand rim
+const SURF_WATER_EDGE_RGB: readonly [number, number, number] = [44, 204, 212];
+const SURF_WATER_DEEP_RGB: readonly [number, number, number] = [20, 172, 192];
+const SHALLOW_LAGOON_DEEP_RGB: readonly [number, number, number] = [14, 128, 168];
+const SHELF_DEEP_RGB: readonly [number, number, number] = [11, 84, 132];
+const MID_OCEAN_RGB: readonly [number, number, number] = [8, 56, 98];
+const ABYSS_OCEAN_RGB: readonly [number, number, number] = [6, 40, 76];
+
+const DRY_BEACH_SAND_RGB: readonly [number, number, number] = [246, 224, 160];
+const WET_BEACH_SAND_RGB: readonly [number, number, number] = [176, 142, 88];
+const SHORE_SEA_FEATHER_HALF_M = 0.36;
+
+// Shoreline contour & foam styling constants
+const SHORE_EDGE_LINE_COLOR = 'rgba(12, 74, 110, 0.62)';
+const SHORE_EDGE_LINE_OFFSET_M = 0.22;
+const SHORE_EDGE_LINE_WIDTH_M = 0.65;
+const SHORE_SWASH_COLOR_RGB = '152, 240, 248';
+const SHORE_SWASH_WIDTH_M = 1.95;
+const SHORE_FOAM_WIDTH_M = 0.92;
+const SHORE_FOAM_BASE_ALPHA = 0.56;
+const SHORE_FOAM_PULSE_ALPHA = 0.28;
 
 // 1m-spaced elevation grid with 1m overlap border [-1 .. TILE_SIZE_M + 1] => 67 x 67
 const ELEV_GRID_PAD = 1;
@@ -263,45 +292,85 @@ function sampleOceanColor(
   let g: number;
   let b: number;
 
-  if (elev > -1.8) {
-    // Translucent crystal surf wash hugging the beach edge
-    const t = smoothstep(-1.8, 0.25, elev);
-    [r, g, b] = lerpColor(58, 200, 214, 186, 244, 244, t);
-  } else if (elev > -10) {
-    // Luminous turquoise-aqua lagoon & submerged sandbars
-    const t = smoothstep(-10, -1.8, elev);
-    [r, g, b] = lerpColor(24, 146, 182, 58, 200, 214, t);
-  } else if (elev > -36) {
+  if (elev > SURF_ZONE_DEPTH_M) {
+    // Vivid turquoise-cyan shallow surf hugging the beach edge for crisp water/sand contrast
+    const t = smoothstep(SURF_ZONE_DEPTH_M, SEA_LEVEL + 0.15, elev);
+    [r, g, b] = lerpColor(
+      SURF_WATER_DEEP_RGB[0],
+      SURF_WATER_DEEP_RGB[1],
+      SURF_WATER_DEEP_RGB[2],
+      SURF_WATER_EDGE_RGB[0],
+      SURF_WATER_EDGE_RGB[1],
+      SURF_WATER_EDGE_RGB[2],
+      t
+    );
+  } else if (elev > SHALLOW_WATER_DEPTH_M) {
+    // Luminous turquoise-aqua shallow lagoon (-6m..-1.8m)
+    const t = smoothstep(SHALLOW_WATER_DEPTH_M, SURF_ZONE_DEPTH_M, elev);
+    [r, g, b] = lerpColor(
+      SHALLOW_LAGOON_DEEP_RGB[0],
+      SHALLOW_LAGOON_DEEP_RGB[1],
+      SHALLOW_LAGOON_DEEP_RGB[2],
+      SURF_WATER_DEEP_RGB[0],
+      SURF_WATER_DEEP_RGB[1],
+      SURF_WATER_DEEP_RGB[2],
+      t
+    );
+  } else if (elev > SHELF_WATER_DEPTH_M) {
     // Vibrant continental shelf cerulean
-    const t = smoothstep(-36, -10, elev);
-    [r, g, b] = lerpColor(13, 92, 138, 24, 146, 182, t);
-  } else if (elev > -145) {
+    const t = smoothstep(SHELF_WATER_DEPTH_M, SHALLOW_WATER_DEPTH_M, elev);
+    [r, g, b] = lerpColor(
+      SHELF_DEEP_RGB[0],
+      SHELF_DEEP_RGB[1],
+      SHELF_DEEP_RGB[2],
+      SHALLOW_LAGOON_DEEP_RGB[0],
+      SHALLOW_LAGOON_DEEP_RGB[1],
+      SHALLOW_LAGOON_DEEP_RGB[2],
+      t
+    );
+  } else if (elev > ABYSS_WATER_DEPTH_M) {
     // Mid oceanic sapphire
-    const t = smoothstep(-145, -36, elev);
-    [r, g, b] = lerpColor(8, 56, 98, 13, 92, 138, t);
+    const t = smoothstep(ABYSS_WATER_DEPTH_M, SHELF_WATER_DEPTH_M, elev);
+    [r, g, b] = lerpColor(
+      MID_OCEAN_RGB[0],
+      MID_OCEAN_RGB[1],
+      MID_OCEAN_RGB[2],
+      SHELF_DEEP_RGB[0],
+      SHELF_DEEP_RGB[1],
+      SHELF_DEEP_RGB[2],
+      t
+    );
   } else {
     // Deep pelagic abyssal blue
     const t = clamp((elev + 320) / 175, 0, 1);
-    [r, g, b] = lerpColor(6, 40, 76, 8, 56, 98, t);
+    [r, g, b] = lerpColor(
+      ABYSS_OCEAN_RGB[0],
+      ABYSS_OCEAN_RGB[1],
+      ABYSS_OCEAN_RGB[2],
+      MID_OCEAN_RGB[0],
+      MID_OCEAN_RGB[1],
+      MID_OCEAN_RGB[2],
+      t
+    );
   }
 
-  // Subtle bathymetric contour step highlights (-7m, -20m) for volumetric depth perception
-  const shelfBand = Math.exp(-Math.pow((elev + 7.5) / 1.4, 2)) * 9;
+  // Subtle bathymetric contour step highlights (-7.5m, -22m) for volumetric depth perception
+  const shelfBand = Math.exp(-Math.pow((elev + 7.5) / 1.4, 2)) * 8;
   const dropBand = Math.exp(-Math.pow((elev + 22) / 3.0, 2)) * -7;
 
-  // Seabed sandbar/reef tint in shallows + broad current modulation in deep sea
-  const shallowMask = smoothstep(-45, -2.5, elev);
-  const sandbarTint = (seabedMottle - 0.5) * 22 * shallowMask + (reefNoise - 0.5) * 10 * shallowMask;
+  // Seabed reef variation in shallows (cool-weighted so surf never turns beige) + broad current modulation
+  const shallowMask = smoothstep(-45, -2.2, elev);
+  const sandbarTint = (seabedMottle - 0.5) * 16 * shallowMask + (reefNoise - 0.5) * 9 * shallowMask;
   const deepCurrent = (currentSwell - 0.5) * (12 + 8 * (1 - shallowMask));
 
   // Sunlit caustic light webs shimmering on shallow & shelf seabed
-  const causticStrength = smoothstep(-36, -1.5, elev) * (1 - smoothstep(-0.6, 0.3, elev) * 0.45);
-  const causticBoost = causticLutVal * causticStrength * 26;
+  const causticStrength = smoothstep(-36, -1.5, elev) * (1 - smoothstep(-0.6, 0.3, elev) * 0.55);
+  const causticBoost = causticLutVal * causticStrength * 20;
 
   return [
-    clamp(r + deepCurrent * 0.45 + sandbarTint * 0.85 + causticBoost * 0.65 + shelfBand + dropBand, 0, 255),
-    clamp(g + deepCurrent * 0.85 + sandbarTint * 0.95 + causticBoost * 0.98 + shelfBand * 1.1 + dropBand * 0.8, 0, 255),
-    clamp(b + deepCurrent * 1.05 + sandbarTint * 0.45 + causticBoost * 0.82 + shelfBand * 0.8 + dropBand * 0.4, 0, 255),
+    clamp(r + deepCurrent * 0.4 + sandbarTint * 0.35 + causticBoost * 0.42 + shelfBand * 0.6 + dropBand, 0, 255),
+    clamp(g + deepCurrent * 0.85 + sandbarTint * 0.85 + causticBoost * 0.92 + shelfBand * 1.05 + dropBand * 0.8, 0, 255),
+    clamp(b + deepCurrent * 1.05 + sandbarTint * 0.8 + causticBoost * 0.96 + shelfBand * 0.95 + dropBand * 0.4, 0, 255),
   ];
 }
 
@@ -390,8 +459,17 @@ function sampleLandColor(
       effectiveBeachElev <= 1.8
         ? 1
         : 1 - smoothstep(1.8, maxBeachElev, effectiveBeachElev);
-    const wetRim = elev < 1.1 ? smoothstep(1.1, 0.05, elev) : 0;
-    const [sr, sg, sb] = lerpColor(244, 222, 156, 206, 174, 110, wetRim * 0.65);
+    const wetRim =
+      elev < SEA_LEVEL + 1.15 ? smoothstep(SEA_LEVEL + 1.15, SEA_LEVEL + 0.05, elev) : 0;
+    const [sr, sg, sb] = lerpColor(
+      DRY_BEACH_SAND_RGB[0],
+      DRY_BEACH_SAND_RGB[1],
+      DRY_BEACH_SAND_RGB[2],
+      WET_BEACH_SAND_RGB[0],
+      WET_BEACH_SAND_RGB[1],
+      WET_BEACH_SAND_RGB[2],
+      wetRim * 0.82
+    );
 
     // Prevent sandy beaches from covering steep rocky headlands or high-latitude fjords
     const slopeSandMask = clamp(1 - (slopeMag - 0.14) / 0.22, 0.08, 1);
@@ -637,8 +715,12 @@ function paintTileCanvas(
           (smoothPatchNoise(wx * 1.15, wy * 1.15, 619) - 0.5) * 0.2
         : baseElev;
 
-      // Smooth sub-meter shoreline anti-aliasing (~0.96m feather across sea level)
-      const seaBlend = smoothstep(-0.48, 0.48, elev);
+      // Smooth sub-meter shoreline anti-aliasing (~0.72m feather across sea level)
+      const seaBlend = smoothstep(
+        SEA_LEVEL - SHORE_SEA_FEATHER_HALF_M,
+        SEA_LEVEL + SHORE_SEA_FEATHER_HALF_M,
+        elev
+      );
       const inlandBlend = hasInlandWater ? smoothstep(0.32, 0.68, inlandVal) : 0;
 
       let r = 0;
@@ -729,7 +811,8 @@ export function renderTerrainLayer(
   viewBottom: number,
   timeSec: number,
   showWaves: boolean,
-  maxBakesPerFrame = MAX_BAKES_PER_FRAME
+  maxBakesPerFrame = MAX_BAKES_PER_FRAME,
+  lowQuality = false
 ): void {
   const readyNow = worldMapProvider.isImageReady();
   if (readyNow !== lastMapImageReady) {
@@ -756,7 +839,7 @@ export function renderTerrainLayer(
   for (let ty = minTy; ty <= maxTy; ty++) {
     for (let tx = minTx; tx <= maxTx; tx++) {
       const wrappedTx = ((tx % tilesXTotal) + tilesXTotal) % tilesXTotal;
-      const key = `${wrappedTx}_${ty}`;
+      const key = `v${TERRAIN_CACHE_VERSION}_${wrappedTx}_${ty}`;
       let entry = tileCache.get(key);
 
       if (!entry) {
@@ -803,30 +886,49 @@ export function renderTerrainLayer(
   // 1. Animated shoreline surf & foam ribbons along marching-squares coastal contours
   if (visibleShoreTiles.length > 0) {
     const washPulse = Math.sin(timeSec * 1.35) * 0.5 + 0.5;
-    const foamOffset = 0.25 + washPulse * 1.15;
+    const foamOffset = 0.22 + washPulse * 1.05;
     const outerOffset = 0.8 + Math.sin(timeSec * 1.35 - 0.9) * 0.75;
 
     ctx.save();
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
 
-    // Soft turquoise-aqua outer swash glow
-    ctx.strokeStyle = `rgba(178, 245, 250, ${(0.14 + (1 - washPulse) * 0.1).toFixed(3)})`;
-    ctx.lineWidth = 1.65;
-    ctx.beginPath();
-    for (const tile of visibleShoreTiles) {
-      for (const seg of tile.segments) {
-        const ox = seg.nx * outerOffset;
-        const oy = seg.ny * outerOffset;
-        ctx.moveTo(tile.drawX + seg.x1 + ox, tile.drawY + seg.y1 + oy);
-        ctx.lineTo(tile.drawX + seg.x2 + ox, tile.drawY + seg.y2 + oy);
+    if (!lowQuality) {
+      // Dark-blue contrast water-edge line just seaward of the sand/foam boundary
+      ctx.strokeStyle = SHORE_EDGE_LINE_COLOR;
+      ctx.lineWidth = SHORE_EDGE_LINE_WIDTH_M;
+      ctx.beginPath();
+      for (const tile of visibleShoreTiles) {
+        for (const seg of tile.segments) {
+          const ox = seg.nx * SHORE_EDGE_LINE_OFFSET_M;
+          const oy = seg.ny * SHORE_EDGE_LINE_OFFSET_M;
+          ctx.moveTo(tile.drawX + seg.x1 + ox, tile.drawY + seg.y1 + oy);
+          ctx.lineTo(tile.drawX + seg.x2 + ox, tile.drawY + seg.y2 + oy);
+        }
       }
-    }
-    ctx.stroke();
+      ctx.stroke();
 
-    // Crisp animated whitecap foam ribbon lapping gently onto the beach
-    ctx.strokeStyle = `rgba(240, 253, 255, ${(0.28 + washPulse * 0.24).toFixed(3)})`;
-    ctx.lineWidth = 0.42;
+      // Soft turquoise-aqua outer swash glow
+      ctx.strokeStyle = `rgba(${SHORE_SWASH_COLOR_RGB}, ${(0.22 + (1 - washPulse) * 0.14).toFixed(3)})`;
+      ctx.lineWidth = SHORE_SWASH_WIDTH_M;
+      ctx.beginPath();
+      for (const tile of visibleShoreTiles) {
+        for (const seg of tile.segments) {
+          const ox = seg.nx * outerOffset;
+          const oy = seg.ny * outerOffset;
+          ctx.moveTo(tile.drawX + seg.x1 + ox, tile.drawY + seg.y1 + oy);
+          ctx.lineTo(tile.drawX + seg.x2 + ox, tile.drawY + seg.y2 + oy);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Crisp, visible animated whitecap foam ribbon lapping onto the beach
+    ctx.strokeStyle = `rgba(244, 254, 255, ${(
+      SHORE_FOAM_BASE_ALPHA +
+      washPulse * SHORE_FOAM_PULSE_ALPHA
+    ).toFixed(3)})`;
+    ctx.lineWidth = SHORE_FOAM_WIDTH_M;
     ctx.beginPath();
     for (const tile of visibleShoreTiles) {
       for (const seg of tile.segments) {
