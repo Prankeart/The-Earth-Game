@@ -8,6 +8,7 @@ const LOW_LOD_PX = 64; // 1 px/m smooth placeholder while streaming
 const MAX_CACHED_TILES = WORLD_CONFIG.TERRAIN_MAX_CACHED_TILES;
 const MAX_BAKES_PER_FRAME = 4;
 const TERRAIN_CACHE_VERSION = 2;
+const DEBUG_TERRAIN_CLASSIFICATION = false;
 
 const SEA_LEVEL = WORLD_CONFIG.SEA_LEVEL;
 const SURF_ZONE_DEPTH_M = SEA_LEVEL - 1.8;
@@ -28,13 +29,13 @@ const WET_BEACH_SAND_RGB: readonly [number, number, number] = [176, 142, 88];
 const SHORE_SEA_FEATHER_HALF_M = 0.36;
 
 // Shoreline contour & foam styling constants
-const SHORE_EDGE_LINE_COLOR = 'rgba(12, 74, 110, 0.62)';
-const SHORE_EDGE_LINE_OFFSET_M = 0.22;
-const SHORE_EDGE_LINE_WIDTH_M = 0.65;
+const SHORE_EDGE_LINE_COLOR = 'rgba(12, 74, 110, 0.45)';
+const SHORE_EDGE_LINE_OFFSET_M = -0.15;
+const SHORE_EDGE_LINE_WIDTH_M = 0.3;
 const SHORE_SWASH_COLOR_RGB = '152, 240, 248';
-const SHORE_SWASH_WIDTH_M = 1.95;
-const SHORE_FOAM_WIDTH_M = 0.92;
-const SHORE_FOAM_BASE_ALPHA = 0.56;
+const SHORE_SWASH_WIDTH_M = 1.0;
+const SHORE_FOAM_WIDTH_M = 0.55;
+const SHORE_FOAM_BASE_ALPHA = 0.7;
 const SHORE_FOAM_PULSE_ALPHA = 0.28;
 
 // 1m-spaced elevation grid with 1m overlap border [-1 .. TILE_SIZE_M + 1] => 67 x 67
@@ -761,6 +762,22 @@ function paintTileCanvas(
         [r, g, b] = lerpColor(r, g, b, ir, ig, ib, inlandBlend);
       }
 
+      if (DEBUG_TERRAIN_CLASSIFICATION) {
+        if (worldMapProvider.isWaterAt(wx, wy)) {
+          r = 236;
+          g = 72;
+          b = 153;
+        } else if (worldMapProvider.isInlandWaterAt(wx, wy)) {
+          r = 250;
+          g = 204;
+          b = 21;
+        } else if (worldMapProvider.isWalkableAt(wx, wy)) {
+          r = 34;
+          g = 197;
+          b = 94;
+        }
+      }
+
       const pIdx = (py * resolutionPx + px) * 4;
       data[pIdx] = r;
       data[pIdx + 1] = g;
@@ -839,7 +856,7 @@ export function renderTerrainLayer(
   for (let ty = minTy; ty <= maxTy; ty++) {
     for (let tx = minTx; tx <= maxTx; tx++) {
       const wrappedTx = ((tx % tilesXTotal) + tilesXTotal) % tilesXTotal;
-      const key = `v${TERRAIN_CACHE_VERSION}_${wrappedTx}_${ty}`;
+      const key = `v${TERRAIN_CACHE_VERSION}_${DEBUG_TERRAIN_CLASSIFICATION ? 'dbg_' : ''}${wrappedTx}_${ty}`;
       let entry = tileCache.get(key);
 
       if (!entry) {
@@ -894,7 +911,7 @@ export function renderTerrainLayer(
     ctx.lineJoin = 'round';
 
     if (!lowQuality) {
-      // Dark-blue contrast water-edge line just seaward of the sand/foam boundary
+      // Dark-blue contrast edge line tucked just inside the landward shoreline lip
       ctx.strokeStyle = SHORE_EDGE_LINE_COLOR;
       ctx.lineWidth = SHORE_EDGE_LINE_WIDTH_M;
       ctx.beginPath();
