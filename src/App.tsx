@@ -128,7 +128,6 @@ import { createWorldEvent, getWorldCycleInfo } from './engine/worldEvents';
 import { clearRenderCaches, renderGameFrame } from './engine/renderer';
 import { generateCaveInterior, isPointInsideCaveWalkable, resolveCaveCollision } from './engine/caves';
 import { renderCaveFrame } from './engine/caveRenderer';
-import { SpatialGrid } from './engine/spatialGrid';
 import { PerformanceGovernor } from './engine/perfGovernor';
 import { soundEngine } from './engine/audio';
 import { clamp, dist, lerp, lerpAngle } from './utils/prng';
@@ -193,57 +192,15 @@ const OnlineLobbyModal = retryableLazy(() =>
   loadOnlineLobbyModal().then((m) => ({ default: m.OnlineLobbyModal }))
 );
 
-const U2M = WORLD_CONFIG.UNIT_TO_METER;
-const PLAYER_WALK_SPEED = WORLD_CONFIG.PLAYER_WALK_SPEED_MPS;
-const CAVE_PLAYER_SPEED = 175;
-const MAX_PLAYER_HP = 100;
-const ABILITY_BASE_COOLDOWN_MS = 18000;
-const ENEMY_NAMES = ['Kızıl Kanca', 'Kara Fırtına', 'Gölge Pruva', 'Demir Borda', 'Korsan Yelkenci'];
-
-function buildInitialSoldiers(save: SaveData): AllySoldier[] {
-  return save.kingdom.soldiers.map((s, idx) => {
-    const a = (idx / Math.max(1, save.kingdom.soldiers.length)) * Math.PI * 2 + Math.random() * 0.4;
-    const rad = (32 + Math.random() * 64) * U2M;
-    return {
-      ...s,
-      x: wrapWorldX(save.player.x + Math.cos(a) * rad),
-      y: clampWorldY(save.player.y + Math.sin(a) * rad),
-      angle: Math.random() * Math.PI * 2,
-      lastAttackTime: 0,
-      hitFlashTime: -1000,
-      walkPhase: idx * 0.8,
-      attackSwingTime: 0,
-      roamWaitUntil: 0,
-      personalSpeedMult: 0.86 + Math.random() * 0.28,
-      wanderSeed: Math.random() * 1000,
-    };
-  });
-}
-
-function buildInitialEscortShips(save: SaveData): AllyShip[] {
-  const count = save.kingdom.escortShipCount;
-  const ships: AllyShip[] = [];
-  for (let i = 0; i < count; i++) {
-    const a = Math.random() * Math.PI * 2;
-    const d = (190 + Math.random() * 240) * U2M;
-    ships.push({
-      id: `ally_ship_${i}_${save.worldSeed}`,
-      name: `Korvet ${i + 1}`,
-      x: wrapWorldX(save.boat.x + Math.cos(a) * d),
-      y: clampWorldY(save.boat.y + Math.sin(a) * d),
-      angle: a + Math.PI * 0.5,
-      hp: ESCORT_SHIP_STATS.maxHp,
-      maxHp: ESCORT_SHIP_STATS.maxHp,
-      lastFireTime: 0,
-      hitFlashTime: -1000,
-      slotIndex: i,
-      nextDecisionTime: 0,
-      cruiseSpeedMult: 0.86 + Math.random() * 0.28,
-      orbitSign: i % 2 === 0 ? 1 : -1,
-    });
-  }
-  return ships;
-}
+import {
+  ABILITY_BASE_COOLDOWN_MS,
+  CAVE_PLAYER_SPEED,
+  ENEMY_NAMES,
+  MAX_PLAYER_HP,
+  PLAYER_WALK_SPEED,
+  U2M,
+} from './game/constants';
+import { createGameState, GameState, resetGameStateFromSave } from './game/GameState';
 
 export default function App() {
   const inviteRoomCode = useMemo(() => {
@@ -378,7 +335,6 @@ export default function App() {
   });
   const [lastRadar, setLastRadar] = useState<RadarReading | null>(null);
   const [activeWorldEvent, setActiveWorldEvent] = useState<ActiveWorldEvent | null>(null);
-  const activeWorldEventRef = useRef<ActiveWorldEvent | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasCssSizeRef = useRef<{ width: number; height: number } | null>(null);
@@ -414,119 +370,11 @@ export default function App() {
   const worldManagerRef = useRef<WorldManager>(
     new WorldManager(save.worldSeed, save.upgrades.luckLevel)
   );
-  const openedTreasureSetRef = useRef<Set<string>>(new Set(save.openedTreasureIds));
-  const collectedPickupSetRef = useRef<Set<string>>(new Set(save.collectedPickupIds));
-  const enemyCombatGridRef = useRef<SpatialGrid<IslandEnemy>>(new SpatialGrid<IslandEnemy>(18));
-  const allyCombatGridRef = useRef<SpatialGrid<AllySoldier>>(new SpatialGrid<AllySoldier>(18));
-  const enemySepGridRef = useRef<SpatialGrid<IslandEnemy>>(new SpatialGrid<IslandEnemy>(3.5));
-  const allySepGridRef = useRef<SpatialGrid<AllySoldier>>(new SpatialGrid<AllySoldier>(3.5));
-  const enemyShipGridRef = useRef<SpatialGrid<EnemyShip>>(new SpatialGrid<EnemyShip>(24));
-  const allyShipGridRef = useRef<SpatialGrid<AllyShip>>(new SpatialGrid<AllyShip>(24));
-  const enemyQueryBufRef = useRef<IslandEnemy[]>([]);
-  const allyQueryBufRef = useRef<AllySoldier[]>([]);
-  const enemyShipQueryBufRef = useRef<EnemyShip[]>([]);
-  const allyShipQueryBufRef = useRef<AllyShip[]>([]);
   const perfGovRef = useRef<PerformanceGovernor>(new PerformanceGovernor());
-  const pendingSyncRef = useRef({
-    rosterDirty: false,
-    shipCountDirty: false,
-    landKills: 0,
-    seaKills: 0,
-    soldiersLost: 0,
-    shipsLost: 0,
-    lastSyncAt: 0,
-  });
 
-  const simRef = useRef({
-    playerX: save.player.x,
-    playerY: save.player.y,
-    playerAngle: save.player.angle,
-    playerHp: save.playerHp,
-    playerHitFlashUntil: 0,
-    isSailing: save.player.isSailing,
-    boatX: save.boat.x,
-    boatY: save.boat.y,
-    boatVx: 0,
-    boatVy: 0,
-    boatAngle: save.boat.angle,
-    boatHp: save.boatHp,
-    boatHitFlashUntil: 0,
-    boatSpeedRatio: 0,
-    walkPhase: 0,
-    digAnimStart: 0,
-    attackAnimStart: 0,
-    lastDigTime: 0,
-    lastCannonTime: 0,
-    lastAttackTime: 0,
-    lastRadarTime: 0,
-    lastAbilityTime: -30000,
-    abilityAuraUntilMs: 0,
-    lastPassiveRegenTime: 0,
-    nextWorldEventTime: performance.now() + 34000,
-    cameraX: save.player.isSailing ? save.boat.x : save.player.x,
-    cameraY: save.player.isSailing ? save.boat.y : save.player.y,
-    zoom: save.player.isSailing ? WORLD_CONFIG.DEFAULT_SAIL_ZOOM : WORLD_CONFIG.DEFAULT_FOOT_ZOOM,
-    screenShake: 0,
-    joystickVec: { x: 0, y: 0 } as Vec2,
-    keys: new Set<string>(),
-    enemies: [] as EnemyShip[],
-    allyShips: buildInitialEscortShips(save),
-    islandEnemies: [] as IslandEnemy[],
-    allySoldiers: buildInitialSoldiers(save),
-    spawnedIslandIds: new Set<string>(),
-    spawnedFactionByIsland: new Map<string, FactionId>(),
-    landProjectiles: [] as LandProjectile[],
-    cannonballs: [] as Cannonball[],
-    floatingLoot: [] as FloatingLoot[],
-    waterRipples: [] as WaterRipple[],
-    nextEnemySpawnTime: performance.now() + 7000,
-    nextCampaignTime: performance.now() + 26000,
-    radarPulses: [] as RadarPulseEffect[],
-    particles: [] as Particle[],
-    floatingTexts: [] as FloatingText[],
-    fortCapture: null as {
-      islandId: string;
-      progress: number;
-      defendersLeft: number;
-      wallHp?: number;
-      maxWallHp?: number;
-    } | null,
-    fortWallsHpByIsland: new Map<string, { hp: number; maxHp: number }>(),
-    lastTributeTime: performance.now(),
-    lastWakeTime: 0,
-    lastSoldierSfxTime: 0,
-    lastCannonSfxTime: 0,
-    lastAutoSaveTime: performance.now(),
-    worldTimeSec: save.worldTimeSec ?? 36,
-    playTimeSec: save.playTimeSec ?? 0,
-    hazards: [] as SeaHazard[],
-    harvestedNodeIds: new Set<string>(save.harvestedNodeIds ?? []),
-    fortTurretFireTimes: new Map<string, number>(),
-    fishing: {
-      active: false,
-      x: 0,
-      y: 0,
-      bite: false,
-      biteAt: 0,
-      expireAt: 0,
-    },
-    activeCave: null as ActiveCaveState | null,
-    arenaChallenge: null as {
-      active: boolean;
-      islandId: string;
-      centerX: number;
-      centerY: number;
-      wave: number;
-      totalWaves: number;
-    } | null,
-  });
+  const [initialSimState] = useState<GameState>(() => createGameState(save));
+  const simRef = useRef<GameState>(initialSimState);
   const sentOnlineAchRef = useRef<Set<string>>(new Set());
-  const weaponAmmoRef = useRef<Partial<Record<WeaponId, number>>>({});
-  const reloadStateRef = useRef<{
-    weaponId: WeaponId;
-    startedAt: number;
-    durationMs: number;
-  } | null>(null);
 
   const pendingGoldReserveRef = useRef<{ amount: number; at: number }>({ amount: 0, at: 0 });
   const onlinePurchaseLockUntilRef = useRef<number>(0);
@@ -536,8 +384,8 @@ export default function App() {
     pendingGoldReserveRef.current = { amount: 0, at: 0 };
     worldManagerRef.current.setSeed(save.worldSeed);
     worldManagerRef.current.setLuckLevel(save.upgrades.luckLevel);
-    openedTreasureSetRef.current = new Set(save.openedTreasureIds);
-    collectedPickupSetRef.current = new Set(save.collectedPickupIds);
+    simRef.current.openedTreasures = new Set(save.openedTreasureIds);
+    simRef.current.collectedPickups = new Set(save.collectedPickupIds);
   }, [save]);
 
   useEffect(() => {
@@ -1292,95 +1140,10 @@ export default function App() {
   );
 
   const applySaveSnapshotToSim = useCallback((nextSave: SaveData, resetWorldEntities: boolean) => {
-    const sim = simRef.current;
-    let pX = nextSave.player.x;
-    let pY = nextSave.player.y;
-    let pAngle = nextSave.player.angle;
-    let bX = nextSave.boat.x;
-    let bY = nextSave.boat.y;
-    let bAngle = nextSave.boat.angle;
-    const isSailing = nextSave.player.isSailing;
-
-    if (worldMapProvider.isImageReady()) {
-      const playerBad =
-        !isSailing &&
-        (worldMapProvider.isWaterAt(pX, pY) ||
-          worldMapProvider.isInlandWaterAt(pX, pY) ||
-          !worldMapProvider.isWalkableAt(pX, pY));
-      const boatBad =
-        !worldMapProvider.isWaterAt(bX, bY) || worldMapProvider.isInlandWaterAt(bX, bY);
-      if (playerBad || boatBad) {
-        const safe = worldMapProvider.findNearestCoastalSpot(
-          isSailing ? bX : pX,
-          isSailing ? bY : pY,
-          120
-        );
-        if (playerBad) {
-          pX = safe.playerX;
-          pY = safe.playerY;
-          pAngle = safe.coastAngle;
-        }
-        if (boatBad) {
-          bX = safe.boatX;
-          bY = safe.boatY;
-          bAngle = safe.boatAngle;
-          if (isSailing) {
-            pX = safe.boatX;
-            pY = safe.boatY;
-          }
-        }
-      }
-    }
-
-    sim.playerX = pX;
-    sim.playerY = pY;
-    sim.playerAngle = pAngle;
-    sim.playerHp = nextSave.playerHp;
-    sim.isSailing = isSailing;
-    sim.boatX = bX;
-    sim.boatY = bY;
-    sim.boatAngle = bAngle;
-    sim.boatHp = nextSave.boatHp;
-    sim.boatVx = 0;
-    sim.boatVy = 0;
-    sim.boatSpeedRatio = 0;
-    sim.cameraX = isSailing ? bX : pX;
-    sim.cameraY = isSailing ? bY : pY;
-    sim.allyShips = buildInitialEscortShips(nextSave);
-    sim.allySoldiers = buildInitialSoldiers(nextSave);
-    pendingSyncRef.current.rosterDirty = false;
-    pendingSyncRef.current.shipCountDirty = false;
-    pendingSyncRef.current.landKills = 0;
-    pendingSyncRef.current.seaKills = 0;
-    pendingSyncRef.current.soldiersLost = 0;
-    pendingSyncRef.current.shipsLost = 0;
-    pendingSyncRef.current.lastSyncAt = 0;
-    sim.worldTimeSec = nextSave.worldTimeSec ?? 36;
-    sim.playTimeSec = nextSave.playTimeSec ?? 0;
-    sim.harvestedNodeIds = new Set(nextSave.harvestedNodeIds ?? []);
-    sim.fishing.active = false;
-    sim.activeCave = null;
-    sim.arenaChallenge = null;
+    resetGameStateFromSave(simRef.current, nextSave, resetWorldEntities);
     sentOnlineAchRef.current.clear();
     if (resetWorldEntities) {
-      reloadStateRef.current = null;
-      weaponAmmoRef.current = {};
       perfGovRef.current.reset();
-      sim.enemies = [];
-      sim.islandEnemies = [];
-      sim.landProjectiles = [];
-      sim.cannonballs = [];
-      sim.floatingLoot = [];
-      sim.hazards = [];
-      sim.waterRipples = [];
-      sim.particles = [];
-      sim.floatingTexts = [];
-      sim.radarPulses = [];
-      sim.fortCapture = null;
-      sim.fortWallsHpByIsland.clear();
-      sim.fortTurretFireTimes.clear();
-      sim.spawnedIslandIds.clear();
-      sim.spawnedFactionByIsland.clear();
       activeEmotesRef.current = [];
     }
   }, []);
@@ -2382,7 +2145,7 @@ export default function App() {
         });
       }
 
-      pendingSyncRef.current.landKills += 1;
+      simRef.current.pendingSync.landKills += 1;
     },
     [spawnParticles]
   );
@@ -2533,9 +2296,9 @@ export default function App() {
   const getWeaponAmmo = useCallback((weaponId: WeaponId): number => {
     const def = WEAPONS[weaponId];
     if (!def || def.kind !== 'RANGED' || !def.magSize) return 0;
-    const cur = weaponAmmoRef.current[weaponId];
+    const cur = simRef.current.weaponAmmo[weaponId];
     if (typeof cur !== 'number') {
-      weaponAmmoRef.current[weaponId] = def.magSize;
+      simRef.current.weaponAmmo[weaponId] = def.magSize;
       return def.magSize;
     }
     return cur;
@@ -2547,9 +2310,9 @@ export default function App() {
       if (!def || def.kind !== 'RANGED' || !def.magSize) return;
       const curAmmo = getWeaponAmmo(weaponId);
       if (curAmmo >= def.magSize) return;
-      if (reloadStateRef.current?.weaponId === weaponId) return;
+      if (simRef.current.reloadState?.weaponId === weaponId) return;
 
-      reloadStateRef.current = {
+      simRef.current.reloadState = {
         weaponId,
         startedAt: performance.now(),
         durationMs: def.reloadMs ?? 1200,
@@ -2590,7 +2353,7 @@ export default function App() {
       );
       const nextWeapon = norm.weaponSlots[slotIndex];
       if (!nextWeapon || nextWeapon === norm.equippedWeapon) return;
-      reloadStateRef.current = null;
+      simRef.current.reloadState = null;
       soundEngine.playWeaponSwitch();
       const def = WEAPONS[nextWeapon];
       const sim = simRef.current;
@@ -2649,9 +2412,9 @@ export default function App() {
 
       if (onlineActiveRef.current) {
         if (!canSubmitOnlinePurchase()) return;
-        reloadStateRef.current = null;
+        simRef.current.reloadState = null;
         if (def.kind === 'RANGED' && def.magSize) {
-          weaponAmmoRef.current[weaponId] = def.magSize;
+          simRef.current.weaponAmmo[weaponId] = def.magSize;
         }
         soundEngine.playWeaponPickup();
         onlineManagerRef.current?.submitLocalCommand({
@@ -2663,9 +2426,9 @@ export default function App() {
       }
 
       reserveGoldSpend(def.shopCost);
-      reloadStateRef.current = null;
+      simRef.current.reloadState = null;
       if (def.kind === 'RANGED' && def.magSize) {
-        weaponAmmoRef.current[weaponId] = def.magSize;
+        simRef.current.weaponAmmo[weaponId] = def.magSize;
       }
       soundEngine.playWeaponPickup();
       commitSave((prev) => {
@@ -2687,9 +2450,9 @@ export default function App() {
     (weaponId: WeaponId, replaceSlotIndex?: number) => {
       const def = WEAPONS[weaponId];
       if (!def || !saveRef.current.unlockedWeapons.includes(weaponId)) return;
-      reloadStateRef.current = null;
-      if (def.kind === 'RANGED' && def.magSize && weaponAmmoRef.current[weaponId] === undefined) {
-        weaponAmmoRef.current[weaponId] = def.magSize;
+      simRef.current.reloadState = null;
+      if (def.kind === 'RANGED' && def.magSize && simRef.current.weaponAmmo[weaponId] === undefined) {
+        simRef.current.weaponAmmo[weaponId] = def.magSize;
       }
       soundEngine.playWeaponSwitch();
 
@@ -2725,7 +2488,7 @@ export default function App() {
 
     const def = WEAPONS[weaponId];
     const now = performance.now();
-    if (reloadStateRef.current?.weaponId === weaponId) return;
+    if (sim.reloadState?.weaponId === weaponId) return;
     if (now - sim.lastAttackTime < def.cooldownMs) return;
 
     if (def.kind === 'RANGED' && def.magSize) {
@@ -2734,7 +2497,7 @@ export default function App() {
         startWeaponReload(weaponId, true);
         return;
       }
-      weaponAmmoRef.current[weaponId] = curAmmo - 1;
+      sim.weaponAmmo[weaponId] = curAmmo - 1;
     }
 
     sim.lastAttackTime = now;
@@ -2851,7 +2614,7 @@ export default function App() {
                     landEnemiesDefeated: prev.landEnemiesDefeated + 1,
                   }));
                 } else {
-                  pendingSyncRef.current.landKills += 1;
+                  sim.pendingSync.landKills += 1;
                 }
               }
             }
@@ -2892,11 +2655,11 @@ export default function App() {
     const scanR = (def.range + 45) * U2M;
     const closeAssistR = 85 * U2M;
     const arenaR = 198 * U2M;
-    const nearbyEnemies = enemyCombatGridRef.current.queryRadius(
+    const nearbyEnemies = sim.grids.enemyCombat.queryRadius(
       sim.playerX,
       sim.playerY,
       scanR,
-      enemyQueryBufRef.current
+      sim.queryBufs.enemy
     );
     for (let i = 0; i < nearbyEnemies.length; i++) {
       const ie = nearbyEnemies[i];
@@ -3316,7 +3079,7 @@ export default function App() {
       const ownedRelics = new Set(saveRef.current.collectedRelicIds ?? []);
       const missingRelics = RELIC_DEFS.filter((r) => !ownedRelics.has(r.id));
       if (missingRelics.length > 0) {
-        const evType = activeWorldEventRef.current?.type;
+        const evType = simRef.current.activeWorldEvent?.type;
         const baseChance = (island.isStarter ? 0.14 : 0.28) + logBonuses.rareLuckBonus;
         const relicChance = Math.min(
           0.85,
@@ -3406,7 +3169,7 @@ export default function App() {
           ? applyWeaponAcquire(prev, foundWeapon, 'PICKUP')
           : null;
         if (foundWeapon && WEAPONS[foundWeapon].magSize) {
-          weaponAmmoRef.current[foundWeapon] = WEAPONS[foundWeapon].magSize;
+          simRef.current.weaponAmmo[foundWeapon] = WEAPONS[foundWeapon].magSize;
         }
         const prevRelics = prev.collectedRelicIds ?? [];
         const nextRelics =
@@ -3715,7 +3478,7 @@ export default function App() {
     }
 
     if (def.kind === 'RANGED' && def.magSize) {
-      weaponAmmoRef.current[altar.weaponId] = def.magSize;
+      simRef.current.weaponAmmo[altar.weaponId] = def.magSize;
     }
     commitSave((prev) => {
       const nextLoadout = applyWeaponAcquire(prev, altar.weaponId, 'PICKUP');
@@ -3975,11 +3738,11 @@ export default function App() {
       // Shockwave area damage around Captain
       const shockDmg = 28 + (saveRef.current.upgrades.crewSkillLevel ?? 1) * 4;
       const shockR = 150 * U2M;
-      const nearby = enemyCombatGridRef.current.queryRadius(
+      const nearby = sim.grids.enemyCombat.queryRadius(
         sim.playerX,
         sim.playerY,
         shockR,
-        enemyQueryBufRef.current
+        sim.queryBufs.enemy
       );
       for (let i = 0; i < nearby.length; i++) {
         const ie = nearby[i];
@@ -4105,7 +3868,7 @@ export default function App() {
       if (sim.fishing.bite) {
         const fish = rollCatchFish(
           saveRef.current.upgrades.luckLevel,
-          activeWorldEventRef.current?.type === 'TREASURE_TIDE'
+          sim.activeWorldEvent?.type === 'TREASURE_TIDE'
         );
         const caughtValue = fish.goldValue;
         soundEngine.playFishingCatch();
@@ -4447,7 +4210,7 @@ export default function App() {
       persistSaveData(loaded);
       setHasSavedProgress(true);
       applySaveSnapshotToSim(loaded, true);
-      activeWorldEventRef.current = null;
+      simRef.current.activeWorldEvent = null;
       setActiveWorldEvent(null);
       setLastRadar(null);
     },
@@ -4699,16 +4462,16 @@ export default function App() {
 
       sim.screenShake = Math.max(0, sim.screenShake - dt * 16);
 
-      if (reloadStateRef.current) {
-        const rs = reloadStateRef.current;
+      if (sim.reloadState) {
+        const rs = sim.reloadState;
         if (currentSave.equippedWeapon !== rs.weaponId) {
-          reloadStateRef.current = null;
+          sim.reloadState = null;
         } else if (now >= rs.startedAt + rs.durationMs) {
           const rDef = WEAPONS[rs.weaponId];
           if (rDef?.magSize) {
-            weaponAmmoRef.current[rs.weaponId] = rDef.magSize;
+            sim.weaponAmmo[rs.weaponId] = rDef.magSize;
           }
-          reloadStateRef.current = null;
+          sim.reloadState = null;
         }
       }
 
@@ -4742,6 +4505,7 @@ export default function App() {
       if (isPlaying && !onlineActiveRef.current) {
         sim.playTimeSec += dt;
         sim.worldTimeSec += dt;
+        // TODO(faz-sonrası): saveRef doğrudan mutasyonu
         saveRef.current.playTimeSec = sim.playTimeSec;
         saveRef.current.worldTimeSec = sim.worldTimeSec;
       }
@@ -4752,10 +4516,10 @@ export default function App() {
 
       // Random World Events Scheduler (Offline)
       if (isPlaying && !onlineActiveRef.current) {
-        const curEv = activeWorldEventRef.current;
+        const curEv = sim.activeWorldEvent;
         if (curEv && now >= curEv.endsAt) {
           const endedType = curEv.type;
-          activeWorldEventRef.current = null;
+          sim.activeWorldEvent = null;
           setActiveWorldEvent(null);
           if (endedType === 'STORM') {
             addFloatingText(
@@ -4772,7 +4536,7 @@ export default function App() {
         } else if (!curEv && now >= sim.nextWorldEventTime) {
           sim.nextWorldEventTime = now + 52000 + Math.random() * 28000;
           const ev = createWorldEvent(cycleInfo.season, now);
-          activeWorldEventRef.current = ev;
+          sim.activeWorldEvent = ev;
           setActiveWorldEvent(ev);
           addFloatingText(activeCenterX, activeCenterY - 48 * U2M, ev.title, '#FDE047');
 
@@ -4992,7 +4756,7 @@ export default function App() {
                         landEnemiesDefeated: prev.landEnemiesDefeated + 1,
                       }));
                     } else {
-                      pendingSyncRef.current.landKills += 1;
+                      sim.pendingSync.landKills += 1;
                     }
                   }
                   break;
@@ -5361,7 +5125,7 @@ export default function App() {
                 '#FDE047'
               );
               if (WEAPONS[wp.weaponId].magSize) {
-                weaponAmmoRef.current[wp.weaponId] = WEAPONS[wp.weaponId].magSize;
+                sim.weaponAmmo[wp.weaponId] = WEAPONS[wp.weaponId].magSize;
               }
               commitSave((prev) => {
                 const nextLoadout = applyWeaponAcquire(prev, wp.weaponId, 'PICKUP');
@@ -5396,16 +5160,16 @@ export default function App() {
       const islandFirstFaction = new Map<string, FactionId>();
       const multiFactionIslands = new Set<string>();
 
-      const enemyCombatGrid = enemyCombatGridRef.current;
-      const allyCombatGrid = allyCombatGridRef.current;
-      const enemySepGrid = enemySepGridRef.current;
-      const allySepGrid = allySepGridRef.current;
-      const enemyShipGrid = enemyShipGridRef.current;
-      const allyShipGrid = allyShipGridRef.current;
-      const enemyQueryBuf = enemyQueryBufRef.current;
-      const allyQueryBuf = allyQueryBufRef.current;
-      const enemyShipQueryBuf = enemyShipQueryBufRef.current;
-      const allyShipQueryBuf = allyShipQueryBufRef.current;
+      const enemyCombatGrid = sim.grids.enemyCombat;
+      const allyCombatGrid = sim.grids.allyCombat;
+      const enemySepGrid = sim.grids.enemySep;
+      const allySepGrid = sim.grids.allySep;
+      const enemyShipGrid = sim.grids.enemyShip;
+      const allyShipGrid = sim.grids.allyShip;
+      const enemyQueryBuf = sim.queryBufs.enemy;
+      const allyQueryBuf = sim.queryBufs.ally;
+      const enemyShipQueryBuf = sim.queryBufs.enemyShip;
+      const allyShipQueryBuf = sim.queryBufs.allyShip;
 
       enemyCombatGrid.clear();
       allyCombatGrid.clear();
@@ -5759,7 +5523,7 @@ export default function App() {
                     false
                   );
                   if (targetAlly.hp <= 0) {
-                    pendingSyncRef.current.rosterDirty = true;
+                    sim.pendingSync.rosterDirty = true;
                     addFloatingText(targetAlly.x, targetAlly.y - 26 * U2M, 'Asker Düştü!', '#F87171', false);
                   }
                 } else if (targetKind === 'PLAYER') {
@@ -6395,7 +6159,7 @@ export default function App() {
                   }
                   addFloatingText(ally.x, ally.y - 18 * U2M, `-${effectiveProjDmg}`, '#FCA5A5', false);
                   if (ally.hp <= 0) {
-                    pendingSyncRef.current.rosterDirty = true;
+                    sim.pendingSync.rosterDirty = true;
                     addFloatingText(ally.x, ally.y - 24 * U2M, 'Asker Düştü!', '#F87171', false);
                   }
                   hit = true;
@@ -6451,8 +6215,8 @@ export default function App() {
         if (sim.allySoldiers[ai].hp <= 0) {
           sim.allySoldiers[ai] = sim.allySoldiers[sim.allySoldiers.length - 1];
           sim.allySoldiers.pop();
-          pendingSyncRef.current.rosterDirty = true;
-          pendingSyncRef.current.soldiersLost += 1;
+          sim.pendingSync.rosterDirty = true;
+          sim.pendingSync.soldiersLost += 1;
         }
       }
 
@@ -6555,7 +6319,7 @@ export default function App() {
               );
               sim.arenaChallenge = null;
               if (grantHarpoon && WEAPONS.ANCIENT_HARPOON.magSize) {
-                weaponAmmoRef.current.ANCIENT_HARPOON = WEAPONS.ANCIENT_HARPOON.magSize;
+                sim.weaponAmmo.ANCIENT_HARPOON = WEAPONS.ANCIENT_HARPOON.magSize;
               }
               commitSave((prev) => {
                 const nextLoadout = grantHarpoon
@@ -7272,7 +7036,7 @@ export default function App() {
       // Cannonballs Ballistics (SpatialGrid + swap-and-pop)
       if (isPlaying) {
         let playerPulledToDock = false;
-        const isStormActive = activeWorldEventRef.current?.type === 'STORM';
+        const isStormActive = sim.activeWorldEvent?.type === 'STORM';
         for (let i = sim.cannonballs.length - 1; i >= 0; i--) {
           const cb = sim.cannonballs[i];
           if (isStormActive) {
@@ -7344,7 +7108,7 @@ export default function App() {
                     });
                   }
                   addFloatingText(enemy.x, enemy.y - 36 * U2M, `${enemy.name} Batırıldı!`, '#FDE047');
-                  pendingSyncRef.current.seaKills += 1;
+                  sim.pendingSync.seaKills += 1;
                 }
 
                 sim.cannonballs[i] = sim.cannonballs[sim.cannonballs.length - 1];
@@ -7441,7 +7205,7 @@ export default function App() {
                     soundEngine.playEnemySunk();
                     spawnParticles(allyShip.x, allyShip.y, 14, '#78350F', 'SPLINTER', 140, 4.0, true);
                     addFloatingText(allyShip.x, allyShip.y - 30 * U2M, 'Refakat Gemisi Battı!', '#EF4444');
-                    pendingSyncRef.current.shipCountDirty = true;
+                    sim.pendingSync.shipCountDirty = true;
                   }
                   sim.cannonballs[i] = sim.cannonballs[sim.cannonballs.length - 1];
                   sim.cannonballs.pop();
@@ -7498,7 +7262,7 @@ export default function App() {
                 sim.enemies = [];
                 sim.cannonballs = [];
                 addFloatingText(safeX, safeY - 32 * U2M, 'Gemi Limana Çekildi!', '#FBBF24');
-                pendingSyncRef.current.shipsLost += 1;
+                sim.pendingSync.shipsLost += 1;
                 commitSave((prev) => ({
                   ...prev,
                   boatHp: sim.boatHp,
@@ -7553,8 +7317,8 @@ export default function App() {
             if (sim.allyShips[ai].hp <= 0) {
               sim.allyShips[ai] = sim.allyShips[sim.allyShips.length - 1];
               sim.allyShips.pop();
-              pendingSyncRef.current.shipCountDirty = true;
-              pendingSyncRef.current.shipsLost += 1;
+              sim.pendingSync.shipCountDirty = true;
+              sim.pendingSync.shipsLost += 1;
             }
           }
         }
@@ -8222,7 +7986,7 @@ export default function App() {
       }
 
       // Flush batched combat losses & kill counts at most every ~380ms to avoid per-death React re-renders
-      const pendingSync = pendingSyncRef.current;
+      const pendingSync = sim.pendingSync;
       if (
         !onlineActiveRef.current &&
         (pendingSync.rosterDirty ||
@@ -8520,8 +8284,8 @@ export default function App() {
               screenShake: sim.screenShake,
               islands: visibleIslands,
               craters: currentSave.dugCraters,
-              openedTreasureIds: openedTreasureSetRef.current,
-              collectedPickupIds: collectedPickupSetRef.current,
+              openedTreasureIds: sim.openedTreasures,
+              collectedPickupIds: sim.collectedPickups,
               player: {
                 x: sim.playerX,
                 y: sim.playerY,
@@ -8583,7 +8347,7 @@ export default function App() {
                 darknessAlpha: cycleInfo.darknessAlpha,
                 tintColor: cycleInfo.tintColor,
               },
-              activeWorldEventType: activeWorldEventRef.current?.type ?? null,
+              activeWorldEventType: sim.activeWorldEvent?.type ?? null,
               abilityAuraUntilMs: sim.abilityAuraUntilMs,
               abilityActive: now < sim.abilityAuraUntilMs,
               activeEmotes,
@@ -8690,11 +8454,11 @@ export default function App() {
         const eqMaxAmmo = eqIsRanged ? eqDef!.magSize! : null;
         const eqAmmo =
           eqId && eqIsRanged
-            ? typeof weaponAmmoRef.current[eqId] === 'number'
-              ? weaponAmmoRef.current[eqId]!
+            ? typeof sim.weaponAmmo[eqId] === 'number'
+              ? sim.weaponAmmo[eqId]!
               : eqMaxAmmo
             : null;
-        const rs = reloadStateRef.current;
+        const rs = sim.reloadState;
         const reloadingNow = Boolean(rs && rs.weaponId === eqId);
         const reloadProg =
           reloadingNow && rs ? clamp((now - rs.startedAt) / Math.max(1, rs.durationMs), 0, 1) : 0;
@@ -9268,13 +9032,13 @@ export default function App() {
     simRef.current.fishing.active = false;
     simRef.current.worldTimeSec = fresh.worldTimeSec ?? 36;
     simRef.current.playTimeSec = 0;
-    pendingSyncRef.current.rosterDirty = false;
-    pendingSyncRef.current.shipCountDirty = false;
-    pendingSyncRef.current.landKills = 0;
-    pendingSyncRef.current.seaKills = 0;
-    pendingSyncRef.current.soldiersLost = 0;
-    pendingSyncRef.current.shipsLost = 0;
-    pendingSyncRef.current.lastSyncAt = 0;
+    simRef.current.pendingSync.rosterDirty = false;
+    simRef.current.pendingSync.shipCountDirty = false;
+    simRef.current.pendingSync.landKills = 0;
+    simRef.current.pendingSync.seaKills = 0;
+    simRef.current.pendingSync.soldiersLost = 0;
+    simRef.current.pendingSync.shipsLost = 0;
+    simRef.current.pendingSync.lastSyncAt = 0;
     perfGovRef.current.reset();
 
     persistSaveData(fresh);
